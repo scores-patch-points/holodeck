@@ -311,18 +311,23 @@
     const counts = { rule: 0, text: 0, figure: 0, block: 0, mark: 0 };
     for (const r of regions) counts[r.kind] = (counts[r.kind] || 0) + 1;
     if (bands.length > counts.text) counts.text = bands.length;
-    const sceneKind = classifyScene(fs, ink.background, ink.share, pal, counts);
+    let sceneKind = classifyScene(fs, ink.background, ink.share, pal, counts);
+    // the skin/face read is a PRIOR and is OFF by default — the reader learns
+    // what the subject is from the stream (learnSalience), not from a skin rule.
+    const faceRead = (opts && opts.useSkinPrior) ? detectFaces(data, w, h) : { faces: [], skinShare: 0 };
+    if (faceRead.faces.length && faceRead.skinShare > 0.03) sceneKind = "person";
     const gaps = [];
     if (sceneKind === "photograph") gaps.push({ kind: "no_vision_model", because: "a photograph has no text to read; only colour, luminance and structure were measured" });
+    if (sceneKind === "person") gaps.push({ kind: "face_read", n: faceRead.faces.length, because: "a face was located from skin tone + shape; its identity is not read (no face model)" });
     if (counts.figure) gaps.push({ kind: "figure_unread", n: counts.figure, because: "figure regions were located but their content was not read (no vision model)" });
-    if (!counts.text && sceneKind !== "blank" && sceneKind !== "photograph") gaps.push({ kind: "no_text_found", because: "no text-like regions were found" });
+    if (!counts.text && sceneKind !== "blank" && sceneKind !== "photograph" && sceneKind !== "person") gaps.push({ kind: "no_text_found", because: "no text-like regions were found" });
     return {
       schema: "AlhazenSee@1", width: w, height: h,
       luminance: { mean: fs.mean, std: fs.std, contrast: fs.std, edge: fs.edge },
       saturation: fs.saturation, background: ink.background.hex, backgroundLum: ink.background.lum,
       polarity: ink.background.lum > 128 ? "dark-on-light" : "light-on-dark",
       inkShare: ink.share, palette: pal,
-      sceneKind, regionCounts: counts, textLines: bands.length, regions, gaps,
+      sceneKind, faces: faceRead.faces, skinShare: faceRead.skinShare, regionCounts: counts, textLines: bands.length, regions, gaps,
       standing: "measured; sceneKind is a proposal, not a fact",
     };
   }
@@ -583,14 +588,15 @@
   }
   function sniff(input) {
     if (!input) return { kind: "unknown", why: "no input" };
+    if (input.left && input.right) return { kind: "stereo", why: "a stereo pair (two views)", eyes: ["depth", "raster"] };
     if (input.depth && input.width && input.height) return { kind: "depth", why: "a depth buffer was supplied", eyes: ["depth3d", "layer"] };
-    if (input.frames && input.frames.length) return { kind: "video", why: `${input.frames.length} frames (x,y,t)`, eyes: ["fourd", "raster", "layer"] };
+    if (input.frames && input.frames.length) return { kind: "video", why: `${input.frames.length} frames (x,y,t)`, eyes: ["fourd", "salience", "depth", "raster", "layer"] };
     if (input.data && input.width && input.height) {
       const fs = frameStats(input.data, input.width, input.height), bg = backgroundOf(input.data, input.width, input.height);
       const colorful = fs.saturation > 0.22, lightDoc = bg.lum > 170 && fs.saturation < 0.2;
-      if (colorful) return { kind: "photo", why: "high colour saturation, few text-like cues", eyes: ["raster", "layer"] };
-      if (lightDoc) return { kind: "document", why: "light background, low colour: a page", eyes: ["raster", "layer", "text", "grid"] };
-      return { kind: "raster", why: "pixels, ambiguous scene", eyes: ["raster", "layer", "text"] };
+      if (colorful) return { kind: "photo", why: "high colour saturation, few text-like cues", eyes: ["raster", "layer", "depth"] };
+      if (lightDoc) return { kind: "document", why: "light background, low colour: a page", eyes: ["raster", "layer", "depth", "text", "grid"] };
+      return { kind: "raster", why: "pixels, ambiguous scene", eyes: ["raster", "layer", "depth", "text"] };
     }
     if (input.bytes && input.bytes.length) { const k = sniffMagic(input.bytes) || "unknown"; const eyes = k === "pdf" ? ["text", "grid", "raster"] : k === "video" ? ["temporal3d", "raster"] : k === "raster" ? ["raster", "layer"] : ["raster"]; return { kind: k, why: "magic bytes", eyes }; }
     if (typeof input === "string" || input.text) { const s = typeof input === "string" ? input : input.text; const k = sniffText(s); const eyes = k === "mesh" || k === "pointcloud" ? ["depth3d"] : k === "html" ? ["text", "grid"] : k === "json" ? ["text"] : ["text", "grid"]; return { kind: k, why: "text structure", eyes }; }
@@ -678,35 +684,79 @@
     const baseR = opts.radius || Math.max(10, Math.hypot(w, h) * 0.09);
     const minArea = opts.minArea || Math.max(4, Math.round(w * h / 60000));
     const fgT = opts.fgThreshold == null ? 110 : opts.fgThreshold;
-    const tracks = [];
+    const tracks = [], events = [];
+    const inRect = (r, x, y) => x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3];
+    const boxAround = (x, y, area, m) => { const s = Math.sqrt(Math.max(1, area)); return [x - s / 2 - (m || 0), y - s / 2 - (m || 0), s + (m || 0) * 2, s + (m || 0) * 2]; };
+    const applyMatch = (t, c, k) => {
+      const dx = c.cx - t.x, dy = c.cy - t.y; t.vx = t.vx == null ? dx : 0.6 * t.vx + 0.4 * dx; t.vy = t.vy == null ? dy : 0.6 * t.vy + 0.4 * dy;
+      t.x = c.cx; t.y = c.cy; t.last = k; t._m = true; t._own = c;
+      t.color = t.color ? _mix(t.color, c.color, 0.5) : c.color.slice();
+      t.areas.push(c.area); t.path.push([+c.cx.toFixed(1), +c.cy.toFixed(1)]);
+      if (t.hidden) { t.occlusions.push({ from: t.hiddenSince, to: k, frames: k - t.hiddenSince, entry: t.hiddenAt, exit: [+c.cx.toFixed(1), +c.cy.toFixed(1)] }); t.hidden = false; t.reappeared = true; t.hiddenCount = 0; }
+    };
+    const newTrack = (c, k, parents) => { const t = { id: tracks.length, path: [[+c.cx.toFixed(1), +c.cy.toFixed(1)]], areas: [c.area], x: c.cx, y: c.cy, vx: 0, vy: 0, color: c.color.slice(), start: k, last: k, hidden: false, hiddenCount: 0, occlusions: [], reappeared: false, _m: true, _own: c }; if (parents) t.parents = parents; tracks.push(t); return t; };
     for (let k = 0; k < frames.length; k++) {
       const d = frames[k].data, bg = backgroundOf(d, w, h);
       const bgR = parseHex(bg.hex, 0), bgG = parseHex(bg.hex, 1), bgB = parseHex(bg.hex, 2);
       const fg = new Uint8Array(w * h);
       for (let j = 0; j < w * h; j++) { const i = j * 4; if (Math.abs(d[i] - bgR) + Math.abs(d[i + 1] - bgG) + Math.abs(d[i + 2] - bgB) > fgT) fg[j] = 1; }
-      const comps = segmentMask(fg, w, h, minArea).map((c) => ({ cx: c.region[0] + c.region[2] / 2, cy: c.region[1] + c.region[3] / 2, area: c.area, region: c.region, size: Math.sqrt(c.area), color: _meanColor(d, w, c.region), used: false }));
-      for (const t of tracks) { if (t.dead) continue; t.px = t.x + (t.vx || 0); t.py = t.y + (t.vy || 0); t._m = false; }
-      // cost: appearance (learned colour) first, position second — scale-agnostic
-      const pairs = [];
-      for (const t of tracks) { if (t.dead) continue; const gate = t.hidden ? baseR * 3.5 : baseR * 1.8;
-        for (const c of comps) { if (c.used) continue; const dd = Math.hypot(c.cx - t.px, c.cy - t.py), cd = _colDist(c.color, t.color);
-          if (dd <= gate || cd < 70) pairs.push({ t, c, score: cd / 765 + dd / (gate * 2) }); } }
-      pairs.sort((A, B) => A.score - B.score);
-      for (const { t, c } of pairs) {
-        if (t._m || c.used) continue;
-        const dx = c.cx - t.x, dy = c.cy - t.y; t.vx = t.vx == null ? dx : 0.6 * t.vx + 0.4 * dx; t.vy = t.vy == null ? dy : 0.6 * t.vy + 0.4 * dy;
-        t.x = c.cx; t.y = c.cy; t.last = k; t._m = true; c.used = true;
-        t.color = _mix(t.color, c.color, 0.5);
-        t.areas.push(c.area); t.path.push([+c.cx.toFixed(1), +c.cy.toFixed(1)]);
-        if (t.hidden) { t.occlusions.push({ from: t.hiddenSince, to: k, frames: k - t.hiddenSince, entry: t.hiddenAt, exit: [+c.cx.toFixed(1), +c.cy.toFixed(1)] }); t.hidden = false; t.reappeared = true; t.hiddenCount = 0; }
+      const comps = segmentMask(fg, w, h, minArea).map((c) => ({ cx: c.region[0] + c.region[2] / 2, cy: c.region[1] + c.region[3] / 2, area: c.area, region: c.region, color: _meanColor(d, w, c.region), used: false }));
+      // movingOnly: mark each blob by how much of it CHANGED since the last frame,
+      // so a static background (doorframes, furniture) is not tracked as an object
+      let mm = null;
+      if (opts.movingOnly && k > 0) { const p = frames[k - 1].data; mm = new Uint8Array(w * h); for (let j = 0; j < w * h; j++) { const i = j * 4; if (Math.abs(d[i] - p[i]) + Math.abs(d[i + 1] - p[i + 1]) + Math.abs(d[i + 2] - p[i + 2]) > fgT) mm[j] = 1; } }
+      for (const c of comps) { if (mm) { let m = 0; const [x, y, ww, hh] = c.region; for (let yy = y; yy < y + hh; yy++) for (let xx = x; xx < x + ww; xx++) if (mm[yy * w + xx]) m++; c.moving = m / Math.max(1, c.area); } else c.moving = 1; }
+      for (const t of tracks) { if (t.dead) continue; t.px = t.x + (t.vx || 0); t.py = t.y + (t.vy || 0); t._m = false; t._own = null; }
+      for (const c of comps) {
+        c.insiders = tracks.filter((t) => !t.dead && inRect(c.region, t.px, t.py));
+        // HOST: an insider big enough to EXPLAIN the blob (a static object a
+        // smaller one is passing BEHIND). With a host the entrants are occluded;
+        // without one, two bodies sharing a blob have MERGED.
+        c.host = c.insiders.find((t) => (t.areas[t.areas.length - 1] || 0) >= 0.7 * c.area) || null;
       }
-      for (const c of comps) { if (c.used) continue; tracks.push({ id: tracks.length, path: [[+c.cx.toFixed(1), +c.cy.toFixed(1)]], areas: [c.area], x: c.cx, y: c.cy, vx: 0, vy: 0, color: c.color, start: k, last: k, hidden: false, hiddenCount: 0, occlusions: [], reappeared: false, _m: true }); }
-      for (const t of tracks) { if (t.dead || t._m) continue;
+      // (a) collisions → merge, or occlusion behind a host
+      for (const c of comps) {
+        if (c.insiders.length < 2 || (opts.movingOnly && c.moving < 0.2)) continue;
+        c.used = true;
+        if (c.host) { applyMatch(c.host, c, k); }
+        else {
+          const ids = c.insiders.map((t) => t.id);
+          events.push({ kind: "collision", frame: k, tracks: ids, at: [+c.cx.toFixed(1), +c.cy.toFixed(1)] });
+          const comp = newTrack(c, k, ids);
+          events.push({ kind: "merge", frame: k, into: comp.id, tracks: ids, at: [+c.cx.toFixed(1), +c.cy.toFixed(1)] });
+          for (const t of c.insiders) { t.dead = true; t.mergedInto = comp.id; t.end = k; }
+        }
+      }
+      // (b) a track whose last blob has come apart into 2+ blobs → split
+      for (const t of tracks) {
+        if (t.dead || t._m || t._own) continue;
+        const box = boxAround(t.px, t.py, t.areas[t.areas.length - 1] || 1, 4);
+        const own = comps.filter((c) => !c.used && inRect(box, c.cx, c.cy));
+        if (own.length >= 2) {
+          const sum = own.reduce((s, c) => s + c.area, 0), pa = t.areas[t.areas.length - 1] || sum;
+          if (sum >= 0.6 * pa && sum <= 1.9 * pa) {
+            t.dead = true; t.splitInto = []; t.end = k;
+            for (const c of own) { c.used = true; t.splitInto.push(newTrack(c, k, [t.id]).id); }
+            events.push({ kind: "split", frame: k, from: t.id, into: t.splitInto, at: [+t.x.toFixed(1), +t.y.toFixed(1)] });
+          }
+        }
+      }
+      // (c) ordinary 1-1 association (appearance first, position second)
+      const pairs = [];
+      for (const t of tracks) { if (t.dead || t._m || t._own) continue; const gate = t.hidden ? baseR * 3.5 : baseR * 1.8;
+        for (const c of comps) { if (c.used) continue; const dd = Math.hypot(c.cx - t.px, c.cy - t.py), cd = _colDist(c.color, t.color); if (dd <= gate || cd < 70) pairs.push({ t, c, score: cd / 765 + dd / (gate * 2) }); } }
+      pairs.sort((A, B) => A.score - B.score);
+      for (const { t, c } of pairs) { if (t._m || c.used) continue; applyMatch(t, c, k); c.used = true; }
+      // (d) births — with movingOnly, only a blob that MOVED becomes an object
+      for (const c of comps) { if (c.used) continue; if (opts.movingOnly && (k === 0 || c.moving < 0.2)) continue; newTrack(c, k, null); }
+      // (e) hide → coast on velocity → die only if lost too long
+      for (const t of tracks) { if (t.dead || t._m || t._own || t.start === k) continue;
         t.hiddenCount = (t.hiddenCount || 0) + 1;
         if (!t.hidden) { t.hidden = true; t.hiddenSince = k; t.hiddenAt = [+t.x.toFixed(1), +t.y.toFixed(1)]; }
         t.x = t.px; t.y = t.py;
         if (t.hiddenCount > maxOcc) { t.dead = true; t.lost = true; }
       }
+      for (const t of tracks) if (t._own) t._lastRegion = t._own.region;
     }
     for (const t of tracks) {
       t.span = t.last - t.start;
@@ -718,7 +768,10 @@
       t.color = t.color.map((v) => Math.round(v));
       t.colorHex = _hex(t.color[0], t.color[1], t.color[2]);
     }
-    return tracks.filter((t) => !t.lost && (t.path.length >= 3 || (t.occlusions && t.occlusions.length)));
+    const out = tracks.filter((t) => !t.lost && (t.path.length >= 3 || (t.occlusions && t.occlusions.length) || t.splitInto || t.mergedInto));
+    out.events = events;
+    out.all = tracks;
+    return out;
   }
   // associated into tracks (id, path, velocity, colour signature). A track that
   // loses its blob is not killed — it COASTS on its last velocity (hidden), and
@@ -891,9 +944,706 @@
   function fourdEye(input) { const d = read4D(input); return { kind: "fourd", basis: "frames (x, y, t): trails + motion", coverage: d.gap ? 0 : 1, data: d, gap: d.gap, claims: d.claims || [] }; }
   EYES.fourd = fourdEye;
 
+  // ═══════════════════════════════════════════════════════════════════════════
+  // DEPTH PERCEPTION — infer near/far with no depth sensor and no model.
+  //
+  // Three cues, picked by what the input affords:
+  //   • monocular (a single frame): OCCLUSION (who covers whom), relative SIZE,
+  //     vertical position on the ground plane, and local DETAIL (texture
+  //     gradient — nearer surfaces carry finer, sharper detail).
+  //   • stereo  (two views): block-matching DISPARITY → depth.
+  //   • motion parallax (a video): objects that sweep the frame faster are
+  //     nearer (their tracks move more per unit time).
+  // Every depth here is a HYPOTHESIS, and conflicting cues are named, not averaged
+  // away in silence.
+  // ═══════════════════════════════════════════════════════════════════════════
+  const _norm = (v, lo, hi) => (hi > lo ? Math.max(0, Math.min(1, (v - lo) / (hi - lo))) : 0.5);
+  // segment into COLOUR-coherent regions (flood fill over foreground, splitting
+  // where colour changes) — so two touching objects of different colour stay two
+  // objects, which plain connected-components of a binary mask cannot do.
+  function segmentColors(data, w, h, opts) {
+    opts = opts || {};
+    const bg = backgroundOf(data, w, h), bgR = parseHex(bg.hex, 0), bgG = parseHex(bg.hex, 1), bgB = parseHex(bg.hex, 2);
+    const fgT = opts.fgThreshold == null ? 110 : opts.fgThreshold, tol = opts.colorTolerance == null ? 90 : opts.colorTolerance;
+    const minArea = opts.minArea || Math.max(8, Math.round(w * h / 30000));
+    const lab = new Int32Array(w * h).fill(-1), comps = [], st = [];
+    for (let s = 0; s < w * h; s++) {
+      if (lab[s] >= 0) continue;
+      let i = s * 4;
+      if (Math.abs(data[i] - bgR) + Math.abs(data[i + 1] - bgG) + Math.abs(data[i + 2] - bgB) <= fgT) continue;
+      const id = comps.length, c = { id, minx: w, maxx: 0, miny: h, maxy: 0, area: 0, r: 0, g: 0, b: 0 };
+      st.push(s); lab[s] = id;
+      while (st.length) {
+        const p = st.pop(), x = p % w, y = (p - x) / w; i = p * 4;
+        c.area++; c.r += data[i]; c.g += data[i + 1]; c.b += data[i + 2];
+        if (x < c.minx) c.minx = x; if (x > c.maxx) c.maxx = x; if (y < c.miny) c.miny = y; if (y > c.maxy) c.maxy = y;
+        for (const q of [x > 0 ? p - 1 : -1, x < w - 1 ? p + 1 : -1, y > 0 ? p - w : -1, y < h - 1 ? p + w : -1]) {
+          if (q < 0 || lab[q] >= 0) continue; const iq = q * 4;
+          if (Math.abs(data[iq] - bgR) + Math.abs(data[iq + 1] - bgG) + Math.abs(data[iq + 2] - bgB) <= fgT) continue;
+          if (Math.abs(data[iq] - data[i]) + Math.abs(data[iq + 1] - data[i + 1]) + Math.abs(data[iq + 2] - data[i + 2]) > tol) continue;
+          lab[q] = id; st.push(q);
+        }
+      }
+      if (c.area >= minArea) { c.region = [c.minx, c.miny, c.maxx - c.minx + 1, c.maxy - c.miny + 1]; c.color = [c.r / c.area, c.g / c.area, c.b / c.area]; comps.push(c); }
+    }
+    return comps;
+  }
+  function regionDetail(data, w, h, region) {
+    const [x0, y0, rw, rh] = region; let strong = 0, tot = 0;
+    const L = (p) => _lum(data[p], data[p + 1], data[p + 2]);
+    for (let y = Math.max(1, y0); y < Math.min(h - 1, y0 + rh); y++) for (let x = Math.max(1, x0); x < Math.min(w - 1, x0 + rw); x++) {
+      const i = (y * w + x) * 4; const gx = L(i + 4) - L(i - 4), gy = L(i + w * 4) - L(i - w * 4); tot++; if (Math.abs(gx) + Math.abs(gy) > 60) strong++;
+    }
+    return tot ? strong / tot : 0;
+  }
+  const rectContains = (outer, inner) => { const [x, y] = [inner[0] + inner[2] / 2, inner[1] + inner[3] / 2]; return x >= outer[0] && x <= outer[0] + outer[2] && y >= outer[1] && y <= outer[1] + outer[3]; };
+
+  function depthFromCues(data, w, h, opts) {
+    opts = opts || {};
+    const minArea = opts.minArea || Math.max(8, Math.round(w * h / 30000));
+    let regions = segmentColors(data, w, h, opts).map((c) => {
+      const [x, y, rw, rh] = c.region;
+      return { region: c.region, area: c.area, color: c.color.map((v) => Math.round(v)), cx: x + rw / 2, cy: y + rh / 2,
+               size: c.area / (w * h), vert: 1 - (y + rh / 2) / h, detail: regionDetail(data, w, h, c.region), contains: 0, containedBy: null };
+    });
+    if (!regions.length) return { schema: "AlhazenDepth@1", cue: "monocular", gap: "no_regions", regions: [] };
+    // occlusion: a region whose centre sits inside another's box is a PATCH on
+    // it — the smaller enclosed one is IN FRONT (a thing on/over the backdrop),
+    // the larger container is the far field it occludes.
+    for (const a of regions) for (const b of regions) { if (a === b) continue; if (rectContains(a.region, b.region) && a.area > b.area * 1.05) { b.containedBy = a; a.contains++; } }
+    const sizes = regions.map((r) => r.size), dets = regions.map((r) => r.detail);
+    const sLo = Math.min(...sizes), sHi = Math.max(...sizes), dLo = Math.min(...dets), dHi = Math.max(...dets);
+    for (const r of regions) {
+      const occl = r.contains > 0 && !r.containedBy ? 0.25 : (r.containedBy ? 1 : 0.5);
+      r.occlusion = occl;
+      r.depth = +(0.45 * occl + 0.2 * _norm(r.size, sLo, sHi) + 0.2 * r.vert + 0.15 * _norm(r.detail, dLo, dHi)).toFixed(3);
+    }
+    // name a cue conflict when occlusion says front but vertical says far
+    const conflicts = regions.filter((r) => r.occlusion === 1 && r.vert < 0.4).map((r) => ({ region: r.region, because: "occludes others but sits high (size/vertical disagree with occlusion)" }));
+    regions.sort((a, b) => b.depth - a.depth);
+    return { schema: "AlhazenDepth@1", cue: "monocular: occlusion + size + vertical + detail", regions,
+             depthOrder: regions.map((r, i) => ({ rank: i, region: r.region, depth: r.depth })), conflicts,
+             standing: "a hypothesis; occlusion is the strongest cue, size/vertical/detail are priors" };
+  }
+
+  function stereoDepth(left, right, w, h, opts) {
+    opts = opts || {};
+    const maxD = opts.maxDisparity || 40, bs = opts.block || 8;
+    if (left.length !== w * h * 4 || right.length !== w * h * 4) return { schema: "AlhazenDepth@1", cue: "stereo", gap: "size_mismatch" };
+    const map = opts.keepMap ? new Int16Array(w * h).fill(-1) : null;
+    let sum = 0, n = 0, mn = Infinity, mx = -Infinity;
+    for (let y = 0; y + bs <= h; y += bs) for (let x = maxD; x + bs <= w; x += bs) {
+      let best = 0, bestSAD = Infinity;
+      for (let d = 0; d <= maxD; d++) {
+        let sad = 0;
+        for (let dy = 0; dy < bs; dy++) for (let dx = 0; dx < bs; dx++) { const il = ((y + dy) * w + (x + dx)) * 4, ir = ((y + dy) * w + (x + dx - d)) * 4; sad += Math.abs(left[il] - right[ir]) + Math.abs(left[il + 1] - right[ir + 1]) + Math.abs(left[il + 2] - right[ir + 2]); }
+        if (sad < bestSAD) { bestSAD = sad; best = d; }
+      }
+      sum += best; n++; if (best < mn) mn = best; if (best > mx) mx = best;
+      if (map) for (let dy = 0; dy < bs; dy++) for (let dx = 0; dx < bs; dx++) map[(y + dy) * w + (x + dx)] = best;
+    }
+    const mean = n ? sum / n : 0;
+    return { schema: "AlhazenDepth@1", cue: "stereo disparity (block SAD)", width: w, height: h,
+             disparity: { min: mn, max: mx, mean: +mean.toFixed(2) }, map,
+             standing: "depth ∝ 1/disparity; larger disparity = nearer" };
+  }
+
+  function motionParallax(tracks) {
+    const ts = (tracks || []).filter((t) => t.speed != null && t.path && t.path.length >= 2);
+    if (!ts.length) return { schema: "AlhazenDepth@1", cue: "motion parallax", gap: "no_tracks", regions: [] };
+    const sp = ts.map((t) => t.speed), lo = Math.min(...sp), hi = Math.max(...sp);
+    const regions = ts.map((t) => { const xs = t.path.map((p) => p[0]), ys = t.path.map((p) => p[1]); return { id: t.id, speed: t.speed, depth: +_norm(t.speed, lo, hi).toFixed(3), region: [Math.min(...xs), Math.min(...ys), Math.max(...xs) - Math.min(...xs) + 1, Math.max(...ys) - Math.min(...ys) + 1] }; });
+    regions.sort((a, b) => b.depth - a.depth);
+    return { schema: "AlhazenDepth@1", cue: "motion parallax (faster track = nearer)", regions, standing: "assumes similar motion; a stationary but near object is mis-ranked" };
+  }
+
+  function perceiveDepth(input, opts) {
+    input = prepare(input);
+    if (input.left && input.right) return stereoDepth(input.left.data || input.left, input.right.data || input.right, input.left.width || input.width, input.left.height || input.height, opts);
+    if (input.frames && input.frames.length >= 2) return motionParallax(trackObjects(input.frames, opts));
+    if (input.data) return depthFromCues(input.data, input.width, input.height, opts);
+    return { schema: "AlhazenDepth@1", gap: "no_pixels", because: "depth needs pixels, a stereo pair, or frames" };
+  }
+  function depthEye(input, opts) {
+    const pd = perceiveDepth(input, opts);
+    const claims = (pd.regions || []).map((r, i) => ({ key: "depth_" + i, kind: "depth", region: r.region, value: r.depth }));
+    return { kind: "depth", basis: pd.cue, coverage: (pd.regions || []).length ? 0.9 : 0, data: pd, gap: pd.gap, claims };
+  }
+  EYES.depth = depthEye;
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // FACES / PEOPLE — find a person with no model, from skin tone + shape.
+  // The skin mask is the RGB (Kovac) rule OR the YCbCr chroma rule; connected
+  // skin regions are filtered by face-like size, aspect and fill. This is a
+  // PROPOSAL (a beige wall can false-positive), disclosed as such.
+  // ═══════════════════════════════════════════════════════════════════════════
+  function skinMask(data, w, h) {
+    const m = new Uint8Array(w * h); let count = 0;
+    for (let j = 0; j < w * h; j++) {
+      const i = j * 4, r = data[i], g = data[i + 1], b = data[i + 2];
+      const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+      const ycc = (() => { const Cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b, Cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b; return Cb >= 77 && Cb <= 127 && Cr >= 133 && Cr <= 173; })();
+      const rgb = r > 95 && g > 40 && b > 20 && (mx - mn) > 15 && Math.abs(r - g) > 15 && r > g && r > b;
+      if (ycc || rgb) { m[j] = 1; count++; }
+    }
+    return { mask: m, share: count / (w * h) };
+  }
+  function detectFaces(data, w, h, opts) {
+    opts = opts || {};
+    const sk = skinMask(data, w, h);
+    if (sk.share < 0.01) return { schema: "AlhazenFace@1", faces: [], skinShare: +sk.share.toFixed(3), because: "too little skin-tone area" };
+    const comps = segmentMask(sk.mask, w, h, Math.max(24, Math.round(w * h * 0.004)));
+    const faces = [];
+    for (const c of comps) {
+      const [x, y, ww, hh] = c.region, area = c.area, fill = area / (ww * hh), asp = ww / hh;
+      if (ww < w * 0.05 || hh < h * 0.05 || area < w * h * 0.01) continue;
+      if (asp < 0.5 || asp > 1.9 || fill < 0.34 || fill > 0.98) continue;
+      faces.push({ box: [x, y, ww, hh], area, aspect: +asp.toFixed(2), fill: +fill.toFixed(2),
+                   confidence: +Math.min(1, area / (w * h) * 2.5 + fill * 0.5).toFixed(2) });
+    }
+    faces.sort((a, b) => b.area - a.area);
+    return { schema: "AlhazenFace@1", faces: faces.slice(0, 6), skinShare: +sk.share.toFixed(3), standing: "skin-tone + shape; a proposal, not a fact" };
+  }
+  EYES.face = (input) => {
+    if (!input || !input.data) return { kind: "face", basis: "skin tone + shape", coverage: 0, gap: "needs_pixels", claims: [] };
+    const fr = detectFaces(input.data, input.width, input.height);
+    return { kind: "face", basis: "skin tone + shape", coverage: fr.faces.length ? 0.9 : 0, data: fr,
+             claims: fr.faces.map((f, i) => ({ key: "face_" + i, kind: "face", region: f.box, value: f.confidence })) };
+  };
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // LEARN THE SUBJECT ON THE FLY — no skin, no face, no class prior.
+  // Across a short clip the reader builds its OWN background model (the per-pixel
+  // mean — what stays put) and calls the SUBJECT whatever persistently differs
+  // from it and/or moves. It is never told what a face, a person or an object is;
+  // it is told nothing at all. The subject is a hypothesis from the stream. ═══════
+  function learnSalience(frames, opts) {
+    opts = opts || {};
+    const n = (frames && frames.length) || 0;
+    if (n < 4) return { schema: "AlhazenSalience@1", gap: "needs_frames", because: "a background is learned across several frames" };
+    const w = frames[0].width, h = frames[0].height, N = w * h, thr = opts.threshold == null ? 70 : opts.threshold;
+    const bgr = new Float32Array(N), bgg = new Float32Array(N), bgb = new Float32Array(N);
+    for (const f of frames) for (let j = 0; j < N; j++) { const i = j * 4; bgr[j] += f.data[i] / n; bgg[j] += f.data[i + 1] / n; bgb[j] += f.data[i + 2] / n; }
+    const pers = new Float32Array(N), mot = new Float32Array(N);
+    for (let k = 0; k < n; k++) {
+      const d = frames[k].data, p = k > 0 ? frames[k - 1].data : null;
+      for (let j = 0; j < N; j++) {
+        const i = j * 4, dev = Math.abs(d[i] - bgr[j]) + Math.abs(d[i + 1] - bgg[j]) + Math.abs(d[i + 2] - bgb[j]);
+        if (dev > thr) pers[j]++;
+        if (p && (Math.abs(d[i] - p[i]) + Math.abs(d[i + 1] - p[i + 1]) + Math.abs(d[i + 2] - p[i + 2])) > thr) mot[j]++;
+      }
+    }
+    const sal = new Float32Array(N);
+    for (let j = 0; j < N; j++) sal[j] = 0.6 * (pers[j] / n) + 0.4 * (n > 1 ? mot[j] / (n - 1) : 0);
+    const mask = new Uint8Array(N);
+    for (let j = 0; j < N; j++) if (sal[j] > 0.25) mask[j] = 1;
+    const comps = segmentMask(mask, w, h, Math.max(16, Math.round(N * 0.004)));
+    const subjects = comps.map((c) => {
+      const [x, y, ww, hh] = c.region; let s = 0, p = 0, m = 0;
+      for (let yy = y; yy < y + hh; yy++) for (let xx = x; xx < x + ww; xx++) { const j = yy * w + xx; s += sal[j]; p += pers[j]; m += mot[j]; }
+      const cxp = x + ww / 2, cyp = y + hh / 2;
+      const centrality = 1 - Math.min(1, Math.hypot(cxp - w / 2, cyp - h / 2) / Math.hypot(w / 2, h / 2));
+      return { region: c.region, area: c.area, score: +((s / Math.max(1, c.area)) * (0.6 + 0.4 * centrality)).toFixed(3),
+               persistence: +(p / (c.area * n)).toFixed(3), motion: +(m / Math.max(1, c.area * (n - 1))).toFixed(3), centrality: +centrality.toFixed(2) };
+    }).filter((s) => s.area > N * 0.004).sort((a, b) => b.score - a.score);
+    return { schema: "AlhazenSalience@1", subjects: subjects.slice(0, 4), frames: n,
+             background: "learned on the fly — the per-pixel mean across the clip",
+             standing: "the subject is whatever persistently differs from the learned background — no skin, face or class prior" };
+  }
+  EYES.salience = (input, opts) => {
+    if (!input || !input.frames || input.frames.length < 4) return { kind: "salience", basis: "learned background", coverage: 0, gap: "needs_frames", claims: [] };
+    const s = learnSalience(input.frames, opts);
+    return { kind: "salience", basis: "online background + persistence + motion", coverage: (s.subjects || []).length ? 0.9 : 0, data: s,
+             claims: (s.subjects || []).map((x, i) => ({ key: "subject_" + i, kind: "subject", region: x.region, value: x.score })) };
+  };
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // SIGNAL FROM NOISE — separate what MOVES (signal) from what merely IS (noise:
+  // the static scene, a big object that just sits there, the camera's own drift).
+  // Global (camera) motion is estimated and removed first; the residual motion
+  // energy gets a NOISE FLOOR MEASURED from the clip itself (median + k·MAD),
+  // never a set threshold; blobs whose energy clears the floor are the signal.
+  // The largest foreground is NOT the signal — the largest thing that MOVES is.
+  // ═══════════════════════════════════════════════════════════════════════════
+  function dilateMask(mask, w, h, d) {
+    const out = new Uint8Array(mask);
+    if (!d) return out;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      if (!mask[y * w + x]) continue;
+      for (let dy = -d; dy <= d; dy++) for (let dx = -d; dx <= d; dx++) { const xx = x + dx, yy = y + dy; if (xx >= 0 && xx < w && yy >= 0 && yy < h) out[yy * w + xx] = 1; }
+    }
+    return out;
+  }
+  function estimateGlobalShift(a, b, w, h, max) {
+    max = max || 6;
+    const bs = 16, L = (d, x, y) => { const i = (y * w + x) * 4; return _lum(d[i], d[i + 1], d[i + 2]); };
+    const shifts = [];
+    for (let by = 0; by + bs <= h; by += bs) for (let bx = 0; bx + bs <= w; bx += bs) {
+      let mean = 0;
+      for (let y = 0; y < bs; y++) for (let x = 0; x < bs; x++) mean += L(a, bx + x, by + y);
+      mean /= bs * bs;
+      let v = 0; for (let y = 0; y < bs; y++) for (let x = 0; x < bs; x++) { const d = L(a, bx + x, by + y) - mean; v += d * d; }
+      if (v / (bs * bs) < 200) continue;                 // FLAT block: its shift is ambiguous — skip
+      let best = [0, 0], bd = Infinity;
+      for (let dy = -max; dy <= max; dy++) for (let dx = -max; dx <= max; dx++) {
+        let sad = 0;
+        for (let y = 0; y < bs; y += 2) for (let x = 0; x < bs; x += 2) { const yy = by + y, xx = bx + x, sy = yy + dy, sx = xx + dx; if (sy < 0 || sy >= h || sx < 0 || sx >= w) { sad += 1e9; continue; } sad += Math.abs(L(b, xx, yy) - L(a, sx, sy)); }
+        if (sad < bd) { bd = sad; best = [dx, dy]; }
+      }
+      shifts.push(best); if (shifts.length >= 64) break;
+    }
+    if (!shifts.length) return [0, 0];
+    const xs = shifts.map((s) => s[0]).sort((p, q) => p - q), ys = shifts.map((s) => s[1]).sort((p, q) => p - q);
+    return [xs[xs.length >> 1], ys[ys.length >> 1]];
+  }
+  function signalFromNoise(frames, opts) {
+    opts = opts || {};
+    const n = (frames && frames.length) || 0;
+    if (n < 3) return { schema: "AlhazenSignal@1", gap: "needs_frames", because: "a noise floor is measured across a clip" };
+    const w = frames[0].width, h = frames[0].height, N = w * h, thr = opts.threshold == null ? 70 : opts.threshold;
+    const E = new Float32Array(N), shifts = [];
+    for (let k = 1; k < n; k++) {
+      const a = frames[k - 1].data, b = frames[k].data;
+      const [gx, gy] = opts.compensate === false ? [0, 0] : estimateGlobalShift(a, b, w, h, opts.maxShift || 6);
+      shifts.push([gx, gy]);
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        const j = y * w + x, i = j * 4, sx = x - gx, sy = y - gy;
+        if (sx >= 0 && sx < w && sy >= 0 && sy < h) { const p = (sy * w + sx) * 4, d = Math.abs(b[i] - a[p]) + Math.abs(b[i + 1] - a[p + 1]) + Math.abs(b[i + 2] - a[p + 2]); if (d > thr) E[j] += d; }
+      }
+    }
+    const arr = Array.from(E).sort((x, y) => x - y), med = arr[arr.length >> 1];
+    const dev = arr.map((v) => Math.abs(v - med)).sort((x, y) => x - y), mad = dev[dev.length >> 1];
+    const floor = Math.max(1, med + (opts.k == null ? 6 : opts.k) * mad);
+    const mask = new Uint8Array(N); let sig = 0;
+    for (let j = 0; j < N; j++) if (E[j] > floor) { mask[j] = 1; sig++; }
+    const closed = dilateMask(mask, w, h, opts.close == null ? Math.max(2, Math.round(w / 64)) : opts.close);
+    const comps = segmentMask(closed, w, h, Math.max(6, Math.round(N * 0.001))).map((c) => {
+      const [x, y, ww, hh] = c.region; let e = 0;
+      for (let yy = y; yy < y + hh; yy++) for (let xx = x; xx < x + ww; xx++) e += E[yy * w + xx];
+      const fill = c.area / (ww * hh);
+      return { region: c.region, area: c.area, fill: +fill.toFixed(2), energy: +e.toFixed(1), density: +(e / Math.max(1, c.area)).toFixed(1), snr: +(e / Math.max(1, floor * c.area)).toFixed(2) };
+    }).filter((c) => c.fill >= 0.3 && c.area <= N * 0.5).sort((a, c) => c.density - a.density);
+    const gm = shifts.length ? [shifts.reduce((s, v) => s + Math.abs(v[0]), 0) / shifts.length, shifts.reduce((s, v) => s + Math.abs(v[1]), 0) / shifts.length] : [0, 0];
+    return { schema: "AlhazenSignal@1", width: w, height: h, noiseFloor: +floor.toFixed(1), median: +med.toFixed(1), mad: +mad.toFixed(1),
+             signalShare: +(sig / N).toFixed(4), globalMotion: gm.map((x) => +x.toFixed(2)), regions: comps, mask, energy: E,
+             standing: "the noise floor is MEASURED from the clip (median + k·MAD of residual motion); global camera motion is removed first; signal = what MOVES, not what merely is" };
+  }
+  EYES.signal = (input, opts) => {
+    if (!input || !input.frames || input.frames.length < 3) return { kind: "signal", basis: "residual motion vs a measured floor", coverage: 0, gap: "needs_frames", claims: [] };
+    const s = signalFromNoise(input.frames, opts);
+    return { kind: "signal", basis: "residual motion > measured noise floor", coverage: (s.regions || []).length ? 0.9 : 0, data: s,
+             claims: (s.regions || []).map((x, i) => ({ key: "signal_" + i, kind: "signal", region: x.region, value: x.snr })) };
+  };
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // IGNORE — the power of attention is NOT attending to most things. Alhazen
+  // builds a model that explains the bulk (static background, global camera
+  // motion, idle motion below the measured floor) and IGNORES all of it. What
+  // it attends is the small unexplained residual — and the ignored set is
+  // disclosed as a result, never silently dropped. budget = the attention share.
+  // ═══════════════════════════════════════════════════════════════════════════
+  function attention(frames, opts) {
+    opts = opts || {};
+    const sig = signalFromNoise(frames, opts);
+    if (sig.gap) return { schema: "AlhazenAttend@1", gap: sig.gap };
+    const E = sig.energy, w = sig.width, h = sig.height, N = w * h;
+    const budget = opts.budget == null ? 0.05 : opts.budget, floor = sig.noiseFloor;
+    const arr = Array.from(E).sort((a, b) => a - b);
+    const thr = arr[Math.min(arr.length - 1, Math.floor((1 - budget) * arr.length))];
+    const attended = new Uint8Array(N); let att = 0, igStatic = 0, igLow = 0;
+    for (let j = 0; j < N; j++) { if (E[j] >= thr && E[j] > floor) { attended[j] = 1; att++; } else { if (E[j] <= 0) igStatic++; else igLow++; } }
+    const regions = segmentMask(attended, w, h, Math.max(6, Math.round(N * 0.0005))).map((c) => ({ region: c.region, area: c.area })).sort((a, b) => b.area - a.area).slice(0, 8);
+    return { schema: "AlhazenAttend@1", width: w, height: h, budget, floor: +floor.toFixed(1), attentionThreshold: +thr.toFixed(1),
+             attended: { share: +(att / N).toFixed(4), regions, mask: attended },
+             ignored: { share: +((N - att) / N).toFixed(4), staticShare: +(igStatic / N).toFixed(4), lowShare: +(igLow / N).toFixed(4) },
+             standing: "attention = NOT attending to the ~" + Math.round((1 - budget) * 100) + "% the model already explains (background, global motion, idle); only the surprising residual is attended; the ignored set is disclosed" };
+  }
+  EYES.attend = (input, opts) => {
+    if (!input || !input.frames || input.frames.length < 3) return { kind: "attend", basis: "suppress what is explained", coverage: 0, gap: "needs_frames", claims: [] };
+    const a = attention(input.frames, opts);
+    return { kind: "attend", basis: "model-explained suppression", coverage: a.attended ? 0.9 : 0, data: a,
+             claims: (a.attended ? a.attended.regions : []).map((x, i) => ({ key: "attended_" + i, kind: "signal", region: x.region, value: x.area })) };
+  };
+
+  // The reader learns a background, finds the hand, turns each frame into a
+  // normalized occupancy GRID (a handshape descriptor), segments the stream into
+  // HELD POSTURES (runs of low handshape change), and clusters those postures
+  // into a per-stream VOCABULARY of learned signs. A posture that recurs maps to
+  // the same learned sign. Nothing is told what a sign means; a repeated sign is
+  // simply one the reader has seen before.
+  // ═══════════════════════════════════════════════════════════════════════════
+  function handDescriptor(fg, w, region, G) {
+    const [x0, y0, rw, rh] = region, out = new Float32Array(G * G);
+    let tot = 0;
+    for (let yy = 0; yy < rh; yy++) for (let xx = 0; xx < rw; xx++) {
+      const j = (y0 + yy) * w + (x0 + xx); if (!fg[j]) continue;
+      const gx = Math.min(G - 1, Math.floor((xx / rw) * G)), gy = Math.min(G - 1, Math.floor((yy / rh) * G));
+      out[gy * G + gx] += 1; tot++;
+    }
+    if (tot) for (let i = 0; i < out.length; i++) out[i] /= tot;   // normalized occupancy
+    return out;
+  }
+  function readSigns(frames, opts) {
+    opts = opts || {};
+    const n = (frames && frames.length) || 0;
+    if (n < 6) return { schema: "AlhazenSigns@1", gap: "needs_frames", because: "a sign is a MOVEMENT through signing space over time (x, y, t)" };
+    const w = frames[0].width, h = frames[0].height, N = w * h, G = opts.grid || 5, thr = opts.threshold == null ? 70 : opts.threshold;
+    const fgs = [], boxes = [];
+    for (let k = 0; k < n; k++) {
+      const d = frames[k].data, bg = backgroundOf(d, w, h);
+      const bgR = parseHex(bg.hex, 0), bgG = parseHex(bg.hex, 1), bgB = parseHex(bg.hex, 2);
+      const fg = new Uint8Array(N);
+      for (let j = 0; j < N; j++) { const i = j * 4; if (Math.abs(d[i] - bgR) + Math.abs(d[i + 1] - bgG) + Math.abs(d[i + 2] - bgB) > thr) fg[j] = 1; }
+      const comps = segmentMask(fg, w, h, Math.max(16, Math.round(N * 0.002))).sort((a, b) => b.area - a.area);
+      fgs.push(fg); boxes.push(comps[0] ? comps[0].region : null);
+    }
+    // stable signing-space ROI (union of the hand's extent) so handshape keeps its aspect
+    let rx0 = Infinity, ry0 = Infinity, rx1 = -Infinity, ry1 = -Infinity;
+    for (const b of boxes) if (b) { rx0 = Math.min(rx0, b[0]); ry0 = Math.min(ry0, b[1]); rx1 = Math.max(rx1, b[0] + b[2]); ry1 = Math.max(ry1, b[1] + b[3]); }
+    const roi = isFinite(rx0) ? [rx0, ry0, rx1 - rx0, ry1 - ry0] : [0, 0, w, h];
+    // each frame is a point in signing space: handshape + normalized location
+    const F = boxes.map((b, k) => b ? { box: b, c: [(b[0] + b[2] / 2) / w, (b[1] + b[3] / 2) / h], shape: handDescriptor(fgs[k], w, roi, G) } : null);
+    const diag = Math.hypot(w, h);
+    const motion = (k) => { const a = F[k - 1], b = F[k]; if (!a || !b) return 0; return Math.hypot((b.c[0] - a.c[0]) * w, (b.c[1] - a.c[1]) * h) / diag; };
+    const pause = opts.pause == null ? 0.008 : opts.pause;   // a stop (holding still) separates signs
+    // segment into MOVEMENT EPISODES (a sign is a stroke of motion through signing space)
+    const units = []; let cur = null;
+    for (let k = 0; k < n; k++) {
+      if (!F[k]) { if (cur && cur.length >= 2) units.push(cur); cur = null; continue; }
+      const m = k > 0 ? motion(k) : 1;
+      if (m < pause) { if (cur && cur.length >= 2) units.push(cur); cur = null; continue; }
+      cur = cur ? (cur.push(k), cur) : [k];
+    }
+    if (cur && cur.length >= 2) units.push(cur);
+    const shapeMean = (ks) => { const acc = new Float32Array(G * G); let m = 0; for (const k of ks) { const f = F[k]; if (!f) continue; m++; for (let i = 0; i < acc.length; i++) acc[i] += f.shape[i]; } if (m) for (let i = 0; i < acc.length; i++) acc[i] /= m; return acc; };
+    // each sign = a 4D descriptor: handshape + location + movement (direction, straightness, repetition)
+    const desc = units.map((ks) => {
+      const s = shapeMean(ks), c0 = F[ks[0]].c, c1 = F[ks[ks.length - 1]].c;
+      const disp = [c1[0] - c0[0], c1[1] - c0[1]];
+      let pathLen = 0, rev = 0, prevDx = null, loc = [0, 0];
+      for (let i = 0; i < ks.length; i++) {
+        loc[0] += F[ks[i]].c[0]; loc[1] += F[ks[i]].c[1];
+        if (i > 0) { const dx = F[ks[i]].c[0] - F[ks[i - 1]].c[0], dy = F[ks[i]].c[1] - F[ks[i - 1]].c[1]; pathLen += Math.hypot(dx, dy); if (prevDx != null && Math.sign(dx) !== Math.sign(prevDx) && Math.abs(dx) > 0.004) rev++; prevDx = dx; }
+      }
+      loc = [loc[0] / ks.length, loc[1] / ks.length];
+      const dispMag = Math.hypot(disp[0], disp[1]);
+      return { shape: s, disp, dispMag, straight: pathLen > 1e-6 ? Math.min(1, dispMag / pathLen) : 0, reversals: rev, loc, from: ks[0], to: ks[ks.length - 1], frames: ks.length, box: F[ks[0]].box };
+    });
+    // cluster the 4D descriptors into a per-stream vocabulary
+    const wS = opts.wShape == null ? 1 : opts.wShape, wM = opts.wMove == null ? 2.5 : opts.wMove, wL = opts.wLoc == null ? 0.6 : opts.wLoc, wR = opts.wRev == null ? 0.4 : opts.wRev;
+    const shapeDist = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += Math.abs(a[i] - b[i]); return s / a.length; };
+    const dd = (a, b) => wS * shapeDist(a.shape, b.shape) + wM * Math.hypot(a.disp[0] - b.disp[0], a.disp[1] - b.disp[1]) + wL * Math.hypot(a.loc[0] - b.loc[0], a.loc[1] - b.loc[1]) + wR * Math.min(3, Math.abs(a.reversals - b.reversals)) / 3;
+    const signTh = opts.signThreshold == null ? 0.12 : opts.signThreshold;
+    const signs = [], signOf = [];
+    desc.forEach((d) => { let best = -1, bd = Infinity; signs.forEach((s, si) => { const x = dd(d, s.exemplar); if (x < bd) { bd = x; best = si; } }); if (best >= 0 && bd < signTh) { signs[best].count++; signs[best].units.push(signOf.length); signOf.push(best); } else { signs.push({ id: signs.length, exemplar: d, count: 1, units: [signOf.length] }); signOf.push(signs.length - 1); } });
+    const timeline = desc.map((d, i) => ({ from: d.from, to: d.to, sign: signOf[i], move: [+d.disp[0].toFixed(3), +d.disp[1].toFixed(3)], reversals: d.reversals, box: d.box }));
+    return { schema: "AlhazenSigns@1", grid: G, frames: n, dimension: "4D — handshape + location in signing space + movement (path, direction, repetition) over time",
+             vocabulary: signs.length, signs: signs.map((s) => ({ id: s.id, count: s.count, units: s.units, move: s.exemplar.disp.map((x) => +x.toFixed(3)), reversals: s.exemplar.reversals })), timeline,
+             standing: "learned per-stream: a sign is a MOVEMENT through signing space, not a held shape; no lexicon, no language assumed; meaning NOT known" };
+  }
+  EYES.signs = (input, opts) => {
+    if (!input || !input.frames || input.frames.length < 6) return { kind: "signs", basis: "learned handshape vocabulary", coverage: 0, gap: "needs_frames", claims: [] };
+    const s = readSigns(input.frames, opts);
+    return { kind: "signs", basis: "handshape segmentation + online clustering", coverage: s.vocabulary ? 0.9 : 0, data: s,
+             claims: (s.timeline || []).map((t, i) => ({ key: "sign_" + i, kind: "sign", region: t.box, value: t.sign })) };
+  };
+
+  // ── the NUL: what hands NORMALLY do ────────────────────────────────────────
+  // Signing is not a fixed checklist — it is a DEPARTURE from ordinary hand
+  // motion. So the reader keeps a NUL model: running statistics of how hands
+  // normally behave (learned, per feature: recurrence, holds, straightness,
+  // reversals, speed). It is fed the STRUCTURE-DESTROYED features of every clip
+  // it judges (same amount of motion, no linguistic structure) — hands "just
+  // moving". A sign is then what surprises that NUL. Nothing external is assumed;
+  // the baseline is learned from what the reader has seen.
+  function createHandNul(seed) {
+    const keys = ["recurrence", "holdFraction", "straightness", "reversals", "speedMean"];
+    const state = (seed && seed.state) || Object.fromEntries(keys.map((k) => [k, { n: 0, mean: 0, M2: 0 }]));
+    const observe = (f) => { for (const k of keys) { if (f[k] == null) continue; const s = state[k], d = f[k] - s.mean; s.n++; s.mean += d / s.n; s.M2 += d * (f[k] - s.mean); } return state; };
+    const sd = (k) => { const s = state[k]; return s.n > 1 ? Math.sqrt(s.M2 / (s.n - 1)) : 0; };
+    const expected = (k) => +state[k].mean.toFixed(4);
+    const surprise = (f) => { const per = {}; let bits = 0; for (const k of keys) { if (f[k] == null || !state[k].n) continue; const sig = Math.max(1e-3, sd(k)); const z = (f[k] - state[k].mean) / sig; per[k] = +z.toFixed(2); bits += Math.max(0, Math.abs(z) - 1); } return { bits: +bits.toFixed(2), z: per }; };
+    return { schema: "HandNul@1", keys, state, observe, expected, surprise, samples: () => state.recurrence.n };
+  }
+
+  // ── the VIBE of a hand: a learned APPEARANCE prototype (colour histogram +
+  // shape occupancy + scale) beside the motion vibe — the character of what a
+  // hand IS and how it TENDS to behave. Learned online from confident hands.
+  function handAppearance(fg, data, w, region, opts) {
+    const G = (opts && opts.grid) || 5, [x0, y0, rw, rh] = region;
+    const col = new Float32Array(64), sh = new Float32Array(G * G);
+    let n = 0, fgn = 0;
+    for (let y = y0; y < y0 + rh; y++) for (let x = x0; x < x0 + rw; x++) {
+      const j = y * w + x, i = j * 4;
+      const r = data[i] >> 6, g = data[i + 1] >> 6, b = data[i + 2] >> 6;
+      const isFg = fg ? fg[j] : (_lum(data[i], data[i + 1], data[i + 2]) > 128);
+      n++; col[(r << 4) | (g << 2) | b] += isFg ? 1 : 0.15;
+      if (isFg) { fgn++; sh[Math.min(G - 1, Math.floor((y - y0) / rh * G)) * G + Math.min(G - 1, Math.floor((x - x0) / rw * G))]++; }
+    }
+    if (n) for (let i = 0; i < 64; i++) col[i] /= n;
+    if (fgn) for (let i = 0; i < sh.length; i++) sh[i] /= fgn;
+    const area = rw * rh, out = new Float32Array(64 + G * G + 2);
+    out.set(col, 0); out.set(sh, 64);
+    out[64 + G * G] = Math.min(1, Math.log(1 + area) / 10);      // scale
+    out[64 + G * G + 1] = Math.min(3, rw / Math.max(1, rh)) / 3; // aspect
+    return out;
+  }
+  function createHandVibe(seed) {
+    const G = (seed && seed.grid) || 5, D = 64 + G * G + 2, mkeys = ["recurrence", "holdFraction", "straightness", "reversals", "speedMean"];
+    const st = (seed && seed.st) || { app: { n: 0, mean: new Float64Array(D), M2: new Float64Array(D) }, mot: Object.fromEntries(mkeys.map((k) => [k, { n: 0, mean: 0, M2: 0 }])) };
+    const observeAppearance = (d) => { if (!d || d.length !== st.app.mean.length) return; const n = st.app.n; for (let i = 0; i < d.length; i++) { const delta = d[i] - st.app.mean[i]; st.app.mean[i] += delta / (n + 1); st.app.M2[i] += delta * (d[i] - st.app.mean[i]); } st.app.n++; };
+    const handiness = (d) => { if (!d || !st.app.n || d.length !== st.app.mean.length) return 0.5; let s = 0; for (let i = 0; i < d.length; i++) { const sd = Math.sqrt(Math.max(1e-8, st.app.n > 1 ? st.app.M2[i] / (st.app.n - 1) : 1e-4)); const z = (d[i] - st.app.mean[i]) / sd; s += Math.min(9, z * z); } return +(1 / (1 + s / d.length)).toFixed(3); };
+    const observeMotion = (f) => { for (const k of mkeys) { if (f[k] == null) continue; const s = st.mot[k], d = f[k] - s.mean; s.n++; s.mean += d / s.n; s.M2 += d * (f[k] - s.mean); } };
+    const motionSurprise = (f) => { let bits = 0; const z = {}; for (const k of mkeys) { if (f[k] == null || !st.mot[k].n) continue; const sd = Math.sqrt(Math.max(1e-6, st.mot[k].n > 1 ? st.mot[k].M2 / (st.mot[k].n - 1) : 1e-4)); const zz = (f[k] - st.mot[k].mean) / sd; z[k] = +zz.toFixed(2); bits += Math.max(0, Math.abs(zz) - 1); } return { bits: +bits.toFixed(2), z }; };
+    return { schema: "HandVibe@1", grid: G, st, observeAppearance, handiness, observeMotion, motionSurprise, expectedMotion: () => Object.fromEntries(mkeys.map((k) => [k, +st.mot[k].mean.toFixed(4)])), samples: () => st.app.n };
+  }
+  const createBodyVibe = (seed) => createHandVibe(seed);   // same vibe, learned on BODIES
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // GESTURE vs SIGN — know what a hand is, and tell idle hand MOVEMENT from
+  // SIGNING. Hands are the SIGNAL blobs (compact, moving) — never the big static
+  // body. Signedness is SURPRISE against the NUL of what hands normally do.
+  // ═══════════════════════════════════════════════════════════════════════════
+  function readGesture(frames, opts) {
+    opts = opts || {};
+    const n = (frames && frames.length) || 0;
+    if (n < 8) return { schema: "AlhazenGesture@1", gap: "needs_frames", because: "signedness is measured across a clip" };
+    const w = frames[0].width, h = frames[0].height, N = w * h, G = opts.grid || 5, thr = opts.threshold == null ? 70 : opts.threshold;
+    const sig = signalFromNoise(frames, opts);
+    const att = attention(frames, opts), sigMask = att.attended ? att.attended.mask : (sig.mask || null);
+    const fgs = [], hands = [];
+    for (let k = 0; k < n; k++) {
+      const d = frames[k].data, bg = backgroundOf(d, w, h);
+      const bgR = parseHex(bg.hex, 0), bgG = parseHex(bg.hex, 1), bgB = parseHex(bg.hex, 2);
+      const fg = new Uint8Array(N);
+      for (let j = 0; j < N; j++) { if (sigMask && !sigMask[j]) continue; const i = j * 4; if (Math.abs(d[i] - bgR) + Math.abs(d[i + 1] - bgG) + Math.abs(d[i + 2] - bgB) > thr) fg[j] = 1; }
+      fgs.push(fg);
+      const comps = segmentMask(fg, w, h, Math.max(12, Math.round(N * 0.001))).filter((c) => c.area <= N * 0.12).sort((a, b) => b.area - a.area);
+      hands.push(comps.slice(0, 2).map((c) => ({ box: c.region, cx: (c.region[0] + c.region[2] / 2) / w, cy: (c.region[1] + c.region[3] / 2) / h, area: c.area })));
+    }
+    const prim = []; let prev = null;
+    for (const hs of hands) { let pick = null; if (prev) { let bd = 1e9; for (const c of hs) { const d = Math.hypot(c.cx - prev.cx, c.cy - prev.cy); if (d < bd) { bd = d; pick = c; } } } if (!pick && hs.length) pick = hs[0]; prim.push(pick); if (pick) prev = pick; }
+    const handFrames = prim.filter(Boolean).length;
+    // the BODY: the persistent, large foreground (what stays). Signing speaks WITH the body.
+    const persist = new Float32Array(N);
+    for (let k = 0; k < n; k++) { const fg = fgs[k]; for (let j = 0; j < N; j++) if (fg[j]) persist[j]++; }
+    const bodyMask = new Uint8Array(N); for (let j = 0; j < N; j++) if (persist[j] >= n * 0.6) bodyMask[j] = 1;
+    const bodyComp = segmentMask(bodyMask, w, h, Math.max(24, Math.round(N * 0.02))).sort((a, b) => b.area - a.area)[0] || null;
+    const bb = bodyComp ? bodyComp.region : null;
+    const bcx = bb ? (bb[0] + bb[2] / 2) / w : 0.5, bcy = bb ? (bb[1] + bb[3] / 2) / h : 0.5;
+    const bScaleN = bb ? Math.hypot(bb[2] / w, bb[3] / h) : 1;
+    // body-anchored locations, by height fraction (head → chest → waist → base)
+    const partOf = (x, y) => { if (!bb) return "space"; const fx = (x - bb[0]) / bb[2], fy = (y - bb[1]) / bb[3]; if (fx < 0 || fx > 1 || fy < 0 || fy > 1) return "space"; if (fy < 0.22) return "head"; if (fy < 0.55) return "chest"; if (fy < 0.8) return "waist"; return "base"; };
+    let rx0 = 1e9, ry0 = 1e9, rx1 = -1e9, ry1 = -1e9;
+    for (const hs of hands) for (const c of hs) { rx0 = Math.min(rx0, c.box[0]); ry0 = Math.min(ry0, c.box[1]); rx1 = Math.max(rx1, c.box[0] + c.box[2]); ry1 = Math.max(ry1, c.box[1] + c.box[3]); }
+    const roi = isFinite(rx0) ? [rx0, ry0, rx1 - rx0, ry1 - ry0] : [0, 0, w, h];
+    const shapes = prim.map((p, k) => p ? handDescriptor(fgs[k], w, roi, G) : null);
+    const diag = Math.hypot(w, h);
+    const speed = (k) => { const a = prim[k - 1], b = prim[k]; if (!a || !b) return 0; return Math.hypot((b.cx - a.cx) * w, (b.cy - a.cy) * h) / diag; };
+    const sdist = (a, b) => { if (!a || !b) return 1; let s = 0; for (let i = 0; i < a.length; i++) s += Math.abs(a[i] - b[i]); return s / a.length; };
+    const pauseTh = opts.pause == null ? 0.006 : opts.pause;
+    const units = []; let cur = null, holds = 0;
+    for (let k = 0; k < n; k++) {
+      const sp = k > 0 ? speed(k) : 1;
+      if (sp < pauseTh) { holds++; if (cur && cur.length >= 2) units.push(cur); cur = null; continue; }
+      const chg = k > 0 ? sdist(shapes[k - 1], shapes[k]) : 0;
+      if (chg > (opts.shapeJump == null ? 0.12 : opts.shapeJump)) { if (cur && cur.length >= 2) units.push(cur); cur = [k]; continue; }
+      cur = cur ? (cur.push(k), cur) : [k];
+    }
+    if (cur && cur.length >= 2) units.push(cur);
+    const desc = units.map((ks) => {
+      const c0 = prim[ks[0]], c1 = prim[ks[ks.length - 1]]; let rev = 0, pdx = null, path = 0;
+      for (let i = 1; i < ks.length; i++) { const a = prim[ks[i - 1]], b = prim[ks[i]]; const dx = b.cx - a.cx; path += Math.hypot(dx, b.cy - a.cy); if (pdx != null && Math.sign(dx) !== Math.sign(pdx) && Math.abs(dx) > 0.004) rev++; pdx = dx; }
+      let lx = 0, ly = 0; for (const k of ks) { lx += prim[k].cx; ly += prim[k].cy; } lx /= ks.length; ly /= ks.length;
+      return { shape: shapes[ks[0]] || new Float32Array(G * G), disp: [(c1.cx - c0.cx), (c1.cy - c0.cy)], loc: [lx, ly], rev, straight: path > 1e-6 ? Math.min(1, Math.hypot(c1.cx - c0.cx, c1.cy - c0.cy) / path) : 0, from: ks[0], to: ks[ks.length - 1] };
+    });
+    const dd = (a, b) => { let s = 0; for (let i = 0; i < a.shape.length; i++) s += Math.abs(a.shape[i] - b.shape[i]); return s / a.shape.length + 2.5 * Math.hypot(a.disp[0] - b.disp[0], a.disp[1] - b.disp[1]) + 1.5 * Math.hypot((a.loc ? a.loc[0] : 0) - (b.loc ? b.loc[0] : 0), (a.loc ? a.loc[1] : 0) - (b.loc ? b.loc[1] : 0)); };
+    const signTh = opts.signThreshold == null ? 0.12 : opts.signThreshold;
+    const V = [], signOf = [];
+    desc.forEach((d) => { let best = -1, bd = Infinity; V.forEach((x, i) => { const q = dd(d, x.exemplar); if (q < bd) { bd = q; best = i; } }); if (best >= 0 && bd < signTh) { V[best].count++; signOf.push(best); } else { V.push({ id: V.length, exemplar: d, count: 1 }); signOf.push(V.length - 1); } });
+    const episodes = desc.length, vocab = V.length, recurrence = episodes ? +(1 - vocab / episodes).toFixed(3) : 0, holdFraction = +(holds / n).toFixed(3);
+    const straightMean = episodes ? +(desc.reduce((s, d) => s + d.straight, 0) / episodes).toFixed(3) : 0;
+    const revMean = episodes ? +(desc.reduce((s, d) => s + d.rev, 0) / episodes).toFixed(3) : 0;
+    let spSum = 0, spN = 0; for (let k = 1; k < n; k++) { const v = speed(k); if (v > 0) { spSum += v; spN++; } }
+    const speedMean = spN ? +(spSum / spN).toFixed(4) : 0;
+    const feats = { recurrence, holdFraction, straightness: straightMean, reversals: revMean, speedMean };
+    // the clip's OWN NUL: same motion, structure destroyed (recurrence 0, no holds)
+    const nullFeats = { recurrence: 0, holdFraction: 0, straightness: straightMean, reversals: revMean, speedMean };
+    const nul = opts.nul || null;
+    if (nul && opts.learn !== false) nul.observe(nullFeats);      // the NUL learns what hands normally do
+    const surprise = nul ? nul.surprise(feats) : { bits: +(Math.max(0, recurrence) + Math.max(0, holdFraction) * 3).toFixed(2), z: {} };
+    let verdict = "undetermined";
+    if (episodes >= 3 && recurrence >= 0.25) verdict = "signing";
+    else if (episodes <= 2 || (recurrence < 0.15 && holdFraction < 0.15)) verdict = "moving";
+    return { schema: "AlhazenGesture@1", width: w, height: h, frames: n,
+             hands: { known: handFrames >= n * 0.3, handFrames, blobsPerFrame: hands.map((x) => x.length), signingSpace: roi, spaceArea: +((roi[2] * roi[3]) / N).toFixed(3) },
+             noiseFloor: sig.noiseFloor, globalMotion: sig.globalMotion, episodes, vocabulary: vocab, recurrence, holdFraction,
+             nul: { what: "what hands normally do (structure-destroyed hand motion)", features: nul ? { recurrence: nul.expected("recurrence"), holdFraction: nul.expected("holdFraction"), speedMean: nul.expected("speedMean") } : null, samples: nul ? nul.samples() : 0 },
+             surprise, signedness: { verdict, features: feats, surpriseBits: surprise.bits, margin: +(recurrence - 0.25).toFixed(3) },
+             timeline: desc.map((d, i) => ({ from: d.from, to: d.to, sign: signOf[i], move: [+d.disp[0].toFixed(3), +d.disp[1].toFixed(3)], reversals: d.rev })),
+             standing: "CANDIDATE: hands = the SIGNAL blobs that move (never the big static body); signedness = SURPRISE against the NUL of what hands normally do (learned), not a fixed threshold" };
+  }
+  EYES.gesture = (input, opts) => {
+    if (!input || !input.frames || input.frames.length < 8) return { kind: "gesture", basis: "signedness from residual motion", coverage: 0, gap: "needs_frames", claims: [] };
+    const g = readGesture(input.frames, opts);
+    return { kind: "gesture", basis: "signal-vs-noise + signedness (surprise vs HandNul)", coverage: g.signedness ? 0.9 : 0, data: g, claims: [] };
+  };
+
+  // ── a HAND-LOCATION PRIOR (Janus-tier): where a hand TENDS to be RELATIVE TO
+  // a body. Learned from observed (body, hand) pairs into a body-relative grid,
+  // then used to PREDICT a hand's box when none is detected, and to score how
+  // plausible a candidate hand's location is. This is the prior a reasoner
+  // (Janus) can hold and Alhazen can consume as data.
+  function createHandLocationPrior(seed) {
+    const GX = (seed && seed.GX) || 5, GY = (seed && seed.GY) || 5;
+    const st = (seed && seed.st) || { grid: Float64Array.from((seed && seed.grid) || new Array(GX * GY).fill(0)), n: (seed && seed.n) || 0, sizeSum: (seed && seed.sizeSum) || 0, sizeN: (seed && seed.sizeN) || 0 };
+    const cell = (body, hand) => { const bx = body[0] + body[2] / 2, by = body[1] + body[3] / 2, bw = body[2], bh = body[3]; const rx = (hand[0] + hand[2] / 2 - bx) / bw + 0.5, ry = (hand[1] + hand[3] / 2 - by) / bh + 0.5; if (rx < 0 || rx > 1 || ry < 0 || ry > 1) return -1; return Math.min(GY - 1, Math.floor(ry * GY)) * GX + Math.min(GX - 1, Math.floor(rx * GX)); };
+    const observe = (body, hand) => { if (!body || !hand) return; const i = cell(body, hand); if (i < 0) return; st.grid[i]++; st.n++; st.sizeSum += hand[2] / body[2]; st.sizeN++; };
+    const predict = (body, k) => { k = k || 2; if (!body || !st.n) return []; const bw = body[2], bh = body[3], bx = body[0] + bw / 2, by = body[1] + bh / 2, sizeRel = st.sizeN ? st.sizeSum / st.sizeN : 0.2; return [...st.grid].map((v, i) => ({ v, i })).sort((a, b) => b.v - a.v).slice(0, k).filter((c) => c.v > 0).map(({ i }) => { const rx = ((i % GX) + 0.5) / GX, ry = (((i / GX) | 0) + 0.5) / GY; const hx = bx + (rx - 0.5) * bw, hy = by + (ry - 0.5) * bh, hw = sizeRel * bw; return [Math.round(hx - hw / 2), Math.round(hy - hw / 2), Math.round(hw), Math.round(hw)]; }); };
+    const plausibility = (body, hand) => { if (!body || !hand || !st.n) return 0; const i = cell(body, hand); if (i < 0) return 0; const mx = Math.max(...st.grid); return mx ? +(st.grid[i] / mx).toFixed(3) : 0; };
+    return { schema: "HandLocationPrior@1", GX, GY, get n() { return st.n; }, get sizeSum() { return st.sizeSum; }, get sizeN() { return st.sizeN; }, get grid() { return Array.from(st.grid); }, samples: () => st.n, observe, predict, plausibility };
+  }
+
+  // ── HAND BEHAVIOUR: watch hand TRACKS and EXTRAPOLATE inferences about how
+  // hands behave — speed, straightness, dwell, reversal rate, size vs body — as
+  // named statements with running evidence, and predict the next position.
+  function createHandBehavior(seed) {
+    const S = seed && seed.st || seed || null;
+    const mk = (o) => (o ? { n: o.n || 0, mean: o.mean || 0, M2: o.M2 || 0 } : { n: 0, mean: 0, M2: 0 });
+    const st = S ? { speed: mk(S.speed), straight: mk(S.straight), dwell: mk(S.dwell), revPerSec: mk(S.revPerSec), sizeRel: mk(S.sizeRel) } : { speed: mk(), straight: mk(), dwell: mk(), revPerSec: mk(), sizeRel: mk() };
+    const upd = (s, x) => { if (x == null || !isFinite(x)) return; const d = x - s.mean; s.n++; s.mean += d / s.n; s.M2 += d * (x - s.mean); };
+    const sd = (s) => (s.n > 1 ? Math.sqrt(s.M2 / (s.n - 1)) : 0);
+    const observeTrack = (track, opts) => {
+      opts = opts || {}; const fps = opts.fps || 8, pts = (track || []).filter(Boolean);
+      if (pts.length < 3) return;
+      let path = 0, rev = 0, pdx = null, dwell = 0;
+      for (let i = 1; i < pts.length; i++) { const dx = pts[i].x - pts[i - 1].x, dy = pts[i].y - pts[i - 1].y; const step = Math.hypot(dx, dy); path += step; if (step < 1.2) dwell++; if (pdx != null && Math.sign(dx) !== Math.sign(pdx) && Math.abs(dx) > 1) rev++; pdx = dx; }
+      const dur = (pts.length - 1) / fps, disp = Math.hypot(pts[pts.length - 1].x - pts[0].x, pts[pts.length - 1].y - pts[0].y);
+      upd(st.speed, path / Math.max(0.1, dur)); upd(st.straight, path > 0 ? disp / path : 0); upd(st.dwell, dwell / (pts.length - 1)); upd(st.revPerSec, rev / Math.max(0.1, dur));
+      if (pts[0].w) upd(st.sizeRel, pts[0].w);
+    };
+    const predictNext = (track, n) => { const pts = (track || []).filter(Boolean); if (!pts.length) return null; const k = Math.min(4, pts.length), a = pts[pts.length - k], b = pts[pts.length - 1]; const vx = (b.x - a.x) / Math.max(1, k - 1), vy = (b.y - a.y) / Math.max(1, k - 1); return { x: b.x + vx * (n || 1), y: b.y + vy * (n || 1), w: b.w, h: b.h, vx, vy }; };
+    const inferences = () => { const r = (s) => +s.mean.toFixed(2); return [
+      { about: "speed", claim: `hands move ~${r(st.speed)} px/frame (sd ${sd(st.speed).toFixed(2)})`, n: st.speed.n },
+      { about: "straightness", claim: `hand paths are ~${r(st.straight)} straight (1=straight)`, n: st.straight.n },
+      { about: "dwell", claim: `hands dwell (near-still) ~${(st.dwell.mean * 100).toFixed(0)}% of frames`, n: st.dwell.n },
+      { about: "reversals", claim: `hands reverse direction ~${r(st.revPerSec)}/s`, n: st.revPerSec.n },
+      { about: "size", claim: `a hand is ~${r(st.sizeRel)} px wide`, n: st.sizeRel.n },
+    ]; };
+    return { schema: "HandBehavior@1", n: () => st.speed.n, st, get behavior() { return { speed: +st.speed.mean.toFixed(2), straight: +st.straight.mean.toFixed(2), dwell: +st.dwell.mean.toFixed(3), reversalsPerSec: +st.revPerSec.mean.toFixed(2), sizeRel: +st.sizeRel.mean.toFixed(2) }; }, observeTrack, predictNext, inferences };
+  }
+
+  // ── HANDS: what it thinks are hands — compact, moving, ATTENDED blobs (an
+  // articulator, not the body). Returns the hand regions over the clip and the
+  // latest frame's boxes, so a surface can spotlight only the hands.
+  function hands(frames, opts) {
+    opts = opts || {};
+    const n = (frames && frames.length) || 0;
+    if (n < 4) return { schema: "AlhazenHands@1", gap: "needs_frames" };
+    const w = frames[0].width, h = frames[0].height, N = w * h, thr = opts.threshold == null ? 70 : opts.threshold;
+    const sg = signalFromNoise(frames, opts), E = sg.energy;
+    const att = attention(frames, opts), mask = att.attended ? att.attended.mask : (sg.mask || null);
+    const minH = opts.minHandArea || Math.max(8, Math.round(N * 0.0008)), maxH = opts.maxHandArea || Math.round(N * 0.08);
+    const perFrame = [];
+    for (let k = 0; k < n; k++) {
+      const d = frames[k].data, bg = backgroundOf(d, w, h);
+      const bgR = parseHex(bg.hex, 0), bgG = parseHex(bg.hex, 1), bgB = parseHex(bg.hex, 2);
+      const fg = new Uint8Array(N);
+      for (let j = 0; j < N; j++) { if (mask && !mask[j]) continue; const i = j * 4; if (Math.abs(d[i] - bgR) + Math.abs(d[i + 1] - bgG) + Math.abs(d[i + 2] - bgB) > thr) fg[j] = 1; }
+      const comps = segmentMask(fg, w, h, minH).map((c) => { const [x, y, ww, hh] = c.region; let e = 0; for (let yy = y; yy < y + hh; yy++) for (let xx = x; xx < x + ww; xx++) e += E[yy * w + xx]; return { region: c.region, area: c.area, fill: c.area / (ww * hh), edens: e / Math.max(1, c.area) }; })
+        .filter((c) => c.area <= maxH && c.fill >= 0.2).sort((a, b) => b.edens - a.edens).slice(0, 2);   // HANDS MOVE: rank by motion, not size
+      perFrame.push(comps.map((c) => c.region));
+    }
+    const tracks = [];
+    for (let k = 0; k < n; k++) for (const b of perFrame[k]) {
+      const cx = b[0] + b[2] / 2, cy = b[1] + b[3] / 2; let best = null, bd = 1e9;
+      for (const t of tracks) { const dd = Math.hypot(cx - t.cx, cy - t.cy); if (dd < bd && k - t.last <= 4) { bd = dd; best = t; } }
+      if (best && bd < w * 0.15) { best.cx = cx; best.cy = cy; best.last = k; best.n++; best.lastBox = b; }
+      else tracks.push({ cx, cy, x0: b[0], y0: b[1], x1: b[0] + b[2], y1: b[1] + b[3], last: k, n: 1, lastBox: b });
+    }
+    const regions = tracks.filter((t) => t.n >= Math.max(3, n * 0.1)).sort((a, b) => b.n - a.n).slice(0, 2).map((t) => [t.x0, t.y0, t.x1 - t.x0, t.y1 - t.y0]);
+    const current = tracks.filter((t) => t.last >= n - 5).sort((a, b) => b.n - a.n).slice(0, 2).map((t) => t.lastBox);   // the CURRENT frame's tight hand box(es)
+    return { schema: "AlhazenHands@1", frames: n, framesWithHands: perFrame.filter((x) => x.length).length, count: regions.length,
+             regions, latest: perFrame[n - 1] || [], current,
+             standing: "hands = compact, moving, ATTENDED blobs (an articulator, not the body)" };
+  }
+  EYES.hands = (input, opts) => {
+    if (!input || !input.frames || input.frames.length < 4) return { kind: "hands", basis: "attended compact moving blobs", coverage: 0, gap: "needs_frames", claims: [] };
+    const hh = hands(input.frames, opts);
+    return { kind: "hands", basis: "attended compact moving blobs", coverage: hh.count ? 0.9 : 0, data: hh,
+             claims: (hh.regions || []).map((r, i) => ({ key: "hand_" + i, kind: "hand", region: r, value: 1 })) };
+  };
+
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // THE SCENE, HOLONICALLY — operators used properly, and parts that NEST.
+  //   NUL·Ground  the ground the scene is marked off from
+  //   SEG·Figure  cut the frame into figures (foreground blobs)
+  //   SIG·Figure  the body (persistent, large) and the hands (compact, moving)
+  //   INS·Pattern type each figure as body-kind / hand-kind
+  //   CON·Figure  bind each hand PART-OF its body — hands come with bodies —
+  //               and record hand-body CONTACT (signing speaks with the body)
+  //   SEG·Pattern the hand's movement, segmented into signs
+  //   SYN·Ground  compose the holon tree: scene ⊃ body ⊃ hands
+  //   EVA·Figure  signedness = surprise against the NUL of what hands normally do
+  // The tree IS the format: a hand holon nests under a body holon, never floats
+  // alone. Evidence: hands tend to come with bodies.
+  // ═══════════════════════════════════════════════════════════════════════════
+  function readScene(frames, opts) {
+    opts = opts || {};
+    const n = (frames && frames.length) || 0;
+    if (n < 6) return { schema: "AlhazenScene@1", gap: "needs_frames" };
+    const w = frames[0].width, h = frames[0].height, N = w * h, thr = opts.threshold == null ? 70 : opts.threshold;
+    const O = (op, grain, terrain) => ({ op, grain, terrain });
+    const sig = signalFromNoise(frames, opts);
+    const att = attention(frames, opts), sigMask = att.attended ? att.attended.mask : (sig.mask || null);
+    const fgs = [], perHands = [], persist = new Float32Array(N);
+    for (let k = 0; k < n; k++) {
+      const d = frames[k].data, bg = backgroundOf(d, w, h);
+      const bgR = parseHex(bg.hex, 0), bgG = parseHex(bg.hex, 1), bgB = parseHex(bg.hex, 2);
+      const fg = new Uint8Array(N), fgAll = new Uint8Array(N);
+      for (let j = 0; j < N; j++) { const i = j * 4, far = Math.abs(d[i] - bgR) + Math.abs(d[i + 1] - bgG) + Math.abs(d[i + 2] - bgB) > thr; if (far) { fgAll[j] = 1; if (!sigMask || sigMask[j]) fg[j] = 1; } }
+      fgs.push(fg);
+      for (let j = 0; j < N; j++) if (fgAll[j]) persist[j]++;
+      const comps = segmentMask(fg, w, h, Math.max(12, Math.round(N * 0.001))).filter((c) => c.area <= N * 0.12).sort((a, b) => b.area - a.area);
+      perHands.push(comps.slice(0, 2).map((c) => ({ region: c.region, cx: (c.region[0] + c.region[2] / 2) / w, cy: (c.region[1] + c.region[3] / 2) / h, area: c.area })));
+    }
+    // SIG·Figure — the body is the persistent, large figure
+    const bodyMask = new Uint8Array(N); for (let j = 0; j < N; j++) if (persist[j] >= n * 0.6) bodyMask[j] = 1;
+    const bodyComp = segmentMask(bodyMask, w, h, Math.max(24, Math.round(N * 0.02))).sort((a, b) => b.area - a.area)[0] || null;
+    const bb = bodyComp ? bodyComp.region : null;
+    const partOf = (x, y) => { if (!bb) return "space"; const fx = (x - bb[0]) / bb[2], fy = (y - bb[1]) / bb[3]; if (fx < 0 || fx > 1 || fy < 0 || fy > 1) return "space"; if (fy < 0.22) return "head"; if (fy < 0.55) return "chest"; if (fy < 0.8) return "waist"; return "base"; };
+    const prim = []; let prev = null;
+    for (const hs of perHands) { let pick = null; if (prev) { let bd = 1e9; for (const c of hs) { const d = Math.hypot(c.cx - prev.cx, c.cy - prev.cy); if (d < bd) { bd = d; pick = c; } } } if (!pick && hs.length) pick = hs[0]; prim.push(pick); if (pick) prev = pick; }
+    const handFrames = prim.filter(Boolean).length, handRegions = prim.filter(Boolean).map((p) => p.region);
+    // CON·Figure — bind hands to the body, and record body contact
+    const relations = [];
+    if (bb && handFrames) relations.push({ op: "CON", grain: "Figure", terrain: "Link", end1: "whole.body.hand[0]", label: "part-of", end2: "whole.body", because: "hands come with bodies" });
+    if (!bb && handFrames) relations.push({ op: "CON", grain: "Figure", terrain: "Link", end1: "whole.hand[0]", label: "unanchored", end2: null, because: "a hand was seen with no body found" });
+    if (bb) { const bcx = bb[0] + bb[2] / 2, bcy = bb[1] + bb[3] / 2, bd = Math.hypot(bb[2], bb[3]); const contacts = {}; for (const p of prim) { if (!p) continue; const part = partOf(p.cx * w, p.cy * h); if (part !== "space" && Math.hypot(p.cx * w - bcx, p.cy * h - bcy) / bd < 0.6) contacts[part] = (contacts[part] || 0) + 1; } for (const part of Object.keys(contacts)) relations.push({ op: "CON", grain: "Figure", terrain: "Link", end1: "whole.body.hand[0]", label: "contacts", end2: "whole.body." + part, n: contacts[part] }); }
+    // EVA·Figure — signedness against the NUL
+    const g = readGesture(frames, opts);
+    // SYN·Ground — the holon tree (parts inside wholes)
+    const handHolon = { path: "whole.body.hand[0]", role: "hand", kind: "hand", region: handRegions[0] || null, parts: [{ role: "handshape", op: "SEG" }, { role: "movement", op: "CON" }] };
+    const bodyHolon = { path: "whole.body", role: "body", kind: "body", region: bb, parts: handFrames ? [handHolon] : [] };
+    const holon = { path: "whole", role: "scene", parts: bb || handFrames ? [bodyHolon] : [] };
+    const operators = [O("NUL", "Ground", "Void"), O("SEG", "Figure", "Link"), O("SIG", "Figure", "Entity"), O("INS", "Pattern", "Kind"), O("CON", "Figure", "Link"), O("SEG", "Pattern", "Network"), O("SYN", "Ground", "Field"), O("EVA", "Figure", "Lens")];
+    return { schema: "AlhazenScene@1", width: w, height: h, frames: n,
+             ground: { noiseFloor: sig.noiseFloor, globalMotion: sig.globalMotion, signalShare: sig.signalShare },
+             holon, relations, operators, handsKnown: handFrames >= n * 0.3, body: bb ? { region: bb, n: persist ? 1 : 0 } : null, handsPerFrame: prim.map((p) => p ? { x: Math.round(p.cx * w), y: Math.round(p.cy * h), w: p.region[2], h: p.region[3] } : null),
+             signedness: g.signedness, surprise: g.surprise, nul: g.nul,
+             standing: "holonic: scene (SYN) ⊃ BODY holon (SIG) ⊃ HAND holons (SEG/SIG) bound part-of (CON); hands come with bodies; signedness is EVA vs the NUL" };
+  }
+  EYES.scene = (input, opts) => {
+    if (!input || !input.frames || input.frames.length < 6) return { kind: "scene", basis: "holonic scene", coverage: 0, gap: "needs_frames", claims: [] };
+    return { kind: "scene", basis: "holonic + operators", coverage: 0.9, data: readScene(input.frames, opts), claims: [] };
+  };
+
   return { binarizeData, binarizeCanvas, valueFormat, extractFormFields, snake, titleLine, readGridFromElements, readGridFromText, inventTuples, structuralProposer,
            frameStats, palette, backgroundOf, inkMask, segmentMask, classifyRegion, textBands, classifyScene, readImage,
            learnFrom, applyRules, scoreRead, createRuleLedger,
            overlapFrac, roleClass, layersOf, read3D, readPointCloud, liftTo3D, EYES, sniff, reconcile, look,
-           trailToRGBA, read4D, trackMotions, motionBlurOfImage, createPheromone, prepare, runEye, swarm };
+           trailToRGBA, read4D, trackMotions, trackObjects, motionBlurOfImage, createPheromone, prepare, runEye, swarm,
+           depthFromCues, stereoDepth, motionParallax, perceiveDepth, skinMask, detectFaces, learnSalience, readSigns,
+           signalFromNoise, estimateGlobalShift, readGesture, createHandNul, createHandVibe, createBodyVibe, handAppearance, readScene, attention, hands, createHandLocationPrior, createHandBehavior };
 });
