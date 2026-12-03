@@ -35,7 +35,7 @@ export const pagePic = (tok, n, w = 480) => API + '/contract/' + encodeURICompon
 export async function page({ dept = '', q = '', sort = 'party', offset = 0, limit = 200 } = {}) {
   if (q.trim().length >= 3) {   // a search is a full-text search: every character of every contract, tolerant of OCR slips
     try { return await get('/search?' + new URLSearchParams({ q: q.trim(), dept, offset, limit: Math.min(limit, 100), per: 12 })); }
-    catch (e) { /* an API that predates /search: headers and the reader's findings only */ }
+    catch (e) { if (e.message !== 'HTTP 404') throw e; /* only an API that predates /search: headers and the reader's findings only. A search that failed is said, never swapped for a narrower one */ }
   }
   const p = new URLSearchParams({ dept, q, sort, offset, limit });
   return get('/contracts?' + p);
