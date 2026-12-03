@@ -10707,7 +10707,7 @@ class Component extends DCLogic {
       onFltAdd: () => fltSet(HD_FLT.addCond(fltRoot, [])), onFltAddGroup: () => fltSet(HD_FLT.addGroup(fltRoot, [])), onFltClear: () => this.setState({ svFlt: fcDept ? HD_FLT.addCond(HD_FLT.newGroup('and'), [], fcDept) : HD_FLT.newGroup('and') }),
       isVm: vmOn, vmCsvUrl: vmOn ? this._vm.M.API + '/export.csv?' + new URLSearchParams([['dept', this._vm.dept], ['q', this._vm.q]].filter(x => x[1])) : '',
       vmReportsUrl: vmOn ? 'reports.html#' + encodeURIComponent(JSON.stringify({ rows: this._vm.dept ? 'vendor' : 'department', cols: 'year', measure: 'count', dept: this._vm.dept || '', q: this._vm.q || '', f: [] })) : '',
-      vmQ: vmOn ? this._vm.q : '', onVmQ: e => this.vmLoad({ q: e.target.value }), vmNote: vmOn ? (this._vm.loading ? 'Loading…' : (dvRows.length !== this._vm.offset ? dvRows.length.toLocaleString() + ' shown · ' : '')
+      vmQ: vmOn ? this._vm.q : '', onVmQ: e => this.vmType(e.target.value), vmNote: vmOn ? (this._vm.loading ? 'Loading…' : (dvRows.length !== this._vm.offset ? dvRows.length.toLocaleString() + ' shown · ' : '')
         + (this._vm.offset >= this._vm.total ? this._vm.total.toLocaleString() + (this._vm.q ? ' found' : ' contracts') : this._vm.offset.toLocaleString() + ' of ' + this._vm.total.toLocaleString())) : '', vmMoreOn: vmOn && this._vm.offset < this._vm.total, onVmMore: () => this.vmLoad({ more: true }),
       hasDept: vmOn ? this._vm.depts.length > 1 : deptVals.length > 1, deptVal: vmOn ? this._vm.dept : ( dIdx >= 0 && fltRoot.items[dIdx].o === 'is' ? fltRoot.items[dIdx].v : ''), deptOpts: vmOn ? [{ v: '', l: 'All departments' }, ...this._vm.depts.slice().sort((a, b) => a.department.localeCompare(b.department)).map(d => ({ v: d.department, l: d.department + ' (' + d.n.toLocaleString() + ')' }))] : [{ v: '', l: 'All departments' }, ...deptVals.map(o => ({ v: o.v, l: o.v + ' (' + o.n + ')' }))],
       onDept: vmOn ? (e => this.vmLoad({ dept: e.target.value })) : e => { const v = e.target.value; fltSet(dIdx >= 0 ? HD_FLT.patch(fltRoot, [dIdx], { o: 'is', v }) : HD_FLT.patch(HD_FLT.addCond(fltRoot, [], fcDept), [fltRoot.items.length], { v })); },
@@ -11625,8 +11625,18 @@ modeSum: { bg: S.readMode === 'summary' ? 'var(--sel)' : 'transparent', color: S
     try { localStorage.setItem('hd:sample-ver:' + id, String(Sp.version || 1)); } catch (e) {}
     if (got) this.toast((Sp.name || 'The sample') + ' — ' + got + ' source' + (got === 1 ? '' : 's') + ' ready. Open any one, or read across all of them.');
   }
+  // typing in the search box: one search once the typing pauses, not one per keystroke — each is a full-text search on
+  // the VM, which finishes its work even when the page has stopped waiting, so partial words queued behind each other.
+  // The pause length is typed in, not measured.
+  vmType(q) {
+    const V = this._vm; if (!V) return;
+    V.q = q; ++V.seq; V.loading = true;   // an answer still in flight is for older text
+    clearTimeout(V._typed); V._typed = setTimeout(() => this.vmLoad(), 600);
+    this.forceUpdate();
+  }
   async vmLoad(o = {}) {
     const V = this._vm; if (!V) return;
+    clearTimeout(V._typed);
     if ('dept' in o) V.dept = o.dept; if ('q' in o) V.q = o.q;
     const more = !!o.more, my = ++V.seq; V.loading = true; this.forceUpdate();
     try {
@@ -11642,7 +11652,7 @@ modeSum: { bg: S.readMode === 'summary' ? 'var(--sel)' : 'transparent', color: S
       if (!more && q.length >= 3) this.setState({ findQ: q, findOpen: true, findI: 0, findN: 0 });
       else if (!more && V._findQ && this.state.findQ === V._findQ) this.setState({ findQ: '', findOpen: false, findI: 0, findN: 0 });
       V._findQ = q.length >= 3 ? q : '';
-    } catch (e) { try { this.toast('Could not reach the contracts service (' + e.message + ').'); } catch (x) {} }
+    } catch (e) { if (my !== V.seq) return; try { this.toast('The search did not finish (' + e.message + '). The list below is from before it; try again.'); } catch (x) {} }
     if (this._vm === V) { V.loading = false; this._key = null; this.forceUpdate(); }
   }
   // a contract named by address that is not on the loaded page: fetch it and put it first
