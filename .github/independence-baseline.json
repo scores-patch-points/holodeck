@@ -1,0 +1,177 @@
+[
+ {
+  "rule": "url",
+  "file": "extension/background.js",
+  "text": "const FOLD_URL = 'https://scores-patch-points.github.io/the-fold/index.html';"
+ },
+ {
+  "rule": "url",
+  "file": "holodeck-heimdall.js",
+  "text": "export const HEIMDALL_SITE = \"https://scores-patch-points.github.io/heimdall/\";"
+ },
+ {
+  "rule": "escape",
+  "file": "holodeck-summary.js",
+  "text": "const GFP = await import('../khora/native/kernel/gfp-claim.js').catch(() => import('./vendor/khora/native/kernel/gfp-claim.js')).catch(() => null);"
+ },
+ {
+  "rule": "sibling",
+  "file": "holodeck-summary.js",
+  "text": "const GFP = await import('../khora/native/kernel/gfp-claim.js').catch(() => import('./vendor/khora/native/kernel/gfp-claim.js')).catch(() => null);"
+ },
+ {
+  "rule": "escape",
+  "file": "holodeck-summary.js",
+  "text": "const { createStreamingDmd } = await import('../khora/native/kernel/dmd-stream.js').catch(() => import('./vendor/khora/native/kernel/dmd-stream.js'));"
+ },
+ {
+  "rule": "sibling",
+  "file": "holodeck-summary.js",
+  "text": "const { createStreamingDmd } = await import('../khora/native/kernel/dmd-stream.js').catch(() => import('./vendor/khora/native/kernel/dmd-stream.js'));"
+ },
+ {
+  "rule": "escape",
+  "file": "lang-eot-roundtrip.mjs",
+  "text": "import { composedRelations } from \"../khora/native/adapters/text/gfp-relations-composed.js\";"
+ },
+ {
+  "rule": "sibling",
+  "file": "lang-eot-roundtrip.mjs",
+  "text": "import { composedRelations } from \"../khora/native/adapters/text/gfp-relations-composed.js\";"
+ },
+ {
+  "rule": "escape",
+  "file": "lang-eot-roundtrip.mjs",
+  "text": "import { classifyWord, dominantClass } from \"../khora/native/adapters/text/wordclass.js\";"
+ },
+ {
+  "rule": "sibling",
+  "file": "lang-eot-roundtrip.mjs",
+  "text": "import { classifyWord, dominantClass } from \"../khora/native/adapters/text/wordclass.js\";"
+ },
+ {
+  "rule": "escape",
+  "file": "lang-eot-roundtrip.mjs",
+  "text": "import { claimFromTriple, render as renderClaim } from \"../khora/native/kernel/gfp-claim.js\";"
+ },
+ {
+  "rule": "sibling",
+  "file": "lang-eot-roundtrip.mjs",
+  "text": "import { claimFromTriple, render as renderClaim } from \"../khora/native/kernel/gfp-claim.js\";"
+ },
+ {
+  "rule": "escape",
+  "file": "lang-eot-roundtrip.mjs",
+  "text": "const ER7 = path.join(HERE, \"..\", \"khora\");"
+ },
+ {
+  "rule": "url",
+  "file": "reading/demo.html",
+  "text": "const WHOLE_URL = 'https://scores-patch-points.github.io/holodeck-samples/titanic-1912/readings.json';"
+ },
+ {
+  "rule": "sibling",
+  "file": "reading/eval/holarchy/run-units.mjs",
+  "text": "const READER = process.env.WIKTIONARY_READER || [join(repo, '..', 'Zenodotus/scripts/wiktionary/lookup.mjs'), join(homedir(), 'Downloads/workspace/Zenodotus/scripts/wiktionary/lookup.mjs')].find((p) ="
+ },
+ {
+  "rule": "url",
+  "file": "reading/index.html",
+  "text": "const TITANIC_URL = 'https://scores-patch-points.github.io/holodeck-samples/titanic-1912/readings.json';"
+ },
+ {
+  "rule": "escape",
+  "file": "tests/matrix-invites.live.mjs",
+  "text": "const SDK_DIR = process.env.HOLODECK_MATRIX_SDK || path.resolve(root, '../eodb/node_modules/matrix-js-sdk');"
+ },
+ {
+  "rule": "sibling",
+  "file": "tests/matrix-invites.live.mjs",
+  "text": "const SDK_DIR = process.env.HOLODECK_MATRIX_SDK || path.resolve(root, '../eodb/node_modules/matrix-js-sdk');"
+ },
+ {
+  "rule": "escape",
+  "file": "tests/matrix-invites.live.mjs",
+  "text": "const eodb = await import(pathToFileURL(path.resolve(root, '../eodb/src/media.js')).href);"
+ },
+ {
+  "rule": "sibling",
+  "file": "tests/matrix-invites.live.mjs",
+  "text": "const eodb = await import(pathToFileURL(path.resolve(root, '../eodb/src/media.js')).href);"
+ },
+ {
+  "rule": "sibling",
+  "file": "tools/build-register-prior.mjs",
+  "text": "const ZEN = resolve(HERE, process.argv.includes('--zen') ? process.argv[process.argv.indexOf('--zen') + 1] : '../../Zenodotus');"
+ },
+ {
+  "rule": "sibling",
+  "file": "tools/build-surprise-priors.mjs",
+  "text": "const ZEN = resolve(HERE, process.argv.includes('--zen') ? process.argv[process.argv.indexOf('--zen') + 1] : '../../Zenodotus');"
+ },
+ {
+  "rule": "absolute",
+  "file": "tools/from-nashville.mjs",
+  "text": "const repo = args.repo || '/Users/mlacy/Documents/3.0/nashville-legistar-archive';"
+ },
+ {
+  "rule": "escape",
+  "file": "tools/ocr-server/to-eot.mjs",
+  "text": "const EO = resolve(process.env.EO_TERMINAL || fileURLToPath(new URL('../../../EO-terminal/', import.meta.url)));"
+ },
+ {
+  "rule": "sibling",
+  "file": "tools/repoint-links.mjs",
+  "text": "[/(^|[^A-Za-z0-9_.-])(?:\\.\\.\\/)+eoreader7\\//g, \"$1../khora/\"],"
+ },
+ {
+  "rule": "sibling",
+  "file": "tools/repoint-links.mjs",
+  "text": "[/(^|[^A-Za-z0-9_.-])(?:\\.\\.\\/)+live_priors\\//g, \"$1../Zenodotus/\"],"
+ },
+ {
+  "rule": "sibling",
+  "file": "vendor-alhazen.mjs",
+  "text": "const from = path.resolve(here, args.includes(\"--from\") ? args[args.indexOf(\"--from\") + 1] : \"../Alhazen\");"
+ },
+ {
+  "rule": "sibling",
+  "file": "vendor-chat.mjs",
+  "text": "const from = path.resolve(here, args.includes(\"--from\") ? args[args.indexOf(\"--from\") + 1] : \"../the-fold\");"
+ },
+ {
+  "rule": "sibling",
+  "file": "vendor-eodb.mjs",
+  "text": "const from = path.resolve(here, args.includes(\"--from\") ? args[args.indexOf(\"--from\") + 1] : \"../eodb\");"
+ },
+ {
+  "rule": "sibling",
+  "file": "vendor-sync.mjs",
+  "text": "const a = process.argv.slice(2), from = path.resolve(here, a.includes(\"--from\") ? a[a.indexOf(\"--from\") + 1] : \"../khora\"), check = a.includes(\"--check\");"
+ },
+ {
+  "rule": "url",
+  "file": "vendor/bare-metal/public/data-chat.js",
+  "text": "const EOREADER_DEFAULT = 'https://clovenbradshaw-ctrl.github.io/eoreader3/';"
+ },
+ {
+  "rule": "url",
+  "file": "vendor/fold-chat/fold-chat-book.js",
+  "text": "url: \"https://raw.githubusercontent.com/scores-patch-points/Zenodotus/main/11-multi-language/war-and-peace/en/pg2600_War_and_Peace_Tolstoy_Maude.txt\","
+ },
+ {
+  "rule": "absolute",
+  "file": "vendor/fold-chat/fold-chat.js",
+  "text": "cwd.type = \"text\"; cwd.value = existing?.cwd || \"\"; cwd.placeholder = \"/Users/you/Documents/your-project\"; cwd.autocomplete = \"off\"; cwd.spellcheck = false;"
+ },
+ {
+  "rule": "sibling",
+  "file": "vendor/khora/native/the-fold/prior-source.mjs",
+  "text": "const janus = path.join(root, \"janus\", \"priors\");"
+ },
+ {
+  "rule": "sibling",
+  "file": "vendor/khora/native/the-fold/prior-source.mjs",
+  "text": "return { kind: \"fs\", dir, also, base: null, root, janus: path.join(root, \"janus\") };"
+ }
+]
