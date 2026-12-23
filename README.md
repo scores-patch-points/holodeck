@@ -17,6 +17,13 @@ python3 -m http.server 8000
 # then open http://localhost:8000/index.html
 ```
 
+## No wrong door
+Every repo of the Fold is a door into the whole: there is **no wrong door**. Whichever one you land in, these two answers are the same. The map: https://github.com/scores-patch-points/scores-patch-points.
+- **To read a text:** there is one reader, Pāṇini: `readDocument` in `reader/reading.js` of [Panini](https://github.com/scores-patch-points/Panini). It turns a text into EOT, with kāraka roles and referents. It refuses to read unless the hyperlexicon answers: get the hyperlexicon running, never switch it off. No other repo owns a reader, and any other way of reading you find is old.
+- **To install and start everything:** install Elinor, from [scores-patch-points/elinor](https://github.com/scores-patch-points/elinor) (private: ask for access), and follow its README. Do not put the parts together by hand. The parts stand alone, write to one shared log, Pharos, and do not call each other; an Elinor instance joins them.
+
+**Here** is a reading and research page, a surface. The reader copied into `vendor/khora/` is an old copy that this page still runs, not the reader to build on.
+
 ## What's vendored, and why
 
 `vendor/` carries in, unchanged, the pieces of two sibling projects this surface is built on top of rather than re-deriving:
@@ -104,7 +111,7 @@ A repo, a report, and a recording don't share affordances, so every ingest is hu
 
 ## Reading a source, not just naming it
 
-Every source the workspace holds is read by eoreader7's own relation reader, in this tab, through `holodeck-reading.js` — the same organs the engine's `POST /v1/read` drives, no server and no prebuilt index. The reader's cast and bonds fold into the same `FoldReadingIndex@2` shape the OHS ground reading already has, and `holodeck-records.js` writes them as `Referents` and `Bonds` beside the corpus, so an upload lands as a read source, not merely a named one. A referent's `standing` is `witnessed` for text.
+Every source the workspace holds is read by the vendored copy of eoreader7's old relation reader (not Panini; see **No wrong door**), in this tab, through `holodeck-reading.js` — the same organs the engine's `POST /v1/read` drives, no server and no prebuilt index. The reader's cast and bonds fold into the same `FoldReadingIndex@2` shape the OHS ground reading already has, and `holodeck-records.js` writes them as `Referents` and `Bonds` beside the corpus, so an upload lands as a read source, not merely a named one. A referent's `standing` is `witnessed` for text.
 
 The reader is a *witness* beside the local finder, never a replacement: measured on real documents the engine reader agreed with only part of the local names (see "The engine reads first"). `holodeck-reading.test.mjs` proves the fold; `falsify.reading.mjs` runs it over a battery of content kinds (prose, legal, transcript, CJK, Cyrillic, dense figures, attributed speech, delimited tables, HTML, code, JSON, near-empty) and checks the fold laws, merge order-stability, and records parity. Its surfaces are kept in null-prototype bags, so a name like `__proto__` is read like any other.
 
@@ -228,7 +235,7 @@ Verification: `npm run test:notebook`, `node vendor-sync.mjs --check`, and `node
 
 ## The engine reads first
 
-Each added document is posted to eoreader7's `POST /v1/read` (model-free; tries `localStorage hd:engine`, then `127.0.0.1:11436`, then `:11476`). The replay draws the engine's own events under an **Engine** stage, and its beings are a *witness* beside the Holodeck's finder: it adds lowercase names and recurring descriptions the local finder cannot see (`kutuzov`, `the contractor`, `the camp`), after the same hygiene every local name passes, and Fort gets an `engine` ant that votes *real* when the engine also admitted a name and stays silent otherwise. If the proxy is down the document is read locally and the Added card says so.
+Each added document is posted to the `POST /v1/read` of an old eoreader7 server, if one is running (today's khora has no such server) (model-free; tries `localStorage hd:engine`, then `127.0.0.1:11436`, then `:11476`). The replay draws the engine's own events under an **Engine** stage, and its beings are a *witness* beside the Holodeck's finder: it adds lowercase names and recurring descriptions the local finder cannot see (`kutuzov`, `the contractor`, `the camp`), after the same hygiene every local name passes, and Fort gets an `engine` ant that votes *real* when the engine also admitted a name and stays silent otherwise. If the proxy is down the document is read locally and the Added card says so.
 
 It does **not** replace the local finder, because measured on three real workspace documents the engine reader agreed with only 10/81, 9/60 and 18/119 of the local names. Its known defects (for the engine, not for a Holodeck workaround): it breaks names at "of" ("Continuum of Care"), admits months and "on tuesday" as beings, splits "Freddie O'Connell" to "O'Connell", and misses "Lauren Riley" and "Department of Law". Documents already in the workspace are still read locally only.
 
